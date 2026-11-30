@@ -77,20 +77,54 @@ static void make_raw_sector(uint8_t* out, const uint8_t* data, uint32_t lba) {
     ecc_block(out + 12, 52, 43, 86, 88, out + 2248);  /* Q */
 }
 
+/* ---------------- Mode 2 (CD-ROM XA) sectors for CD-R images ----------------
+ * A self-booting CD-R data track is Mode 2 Form 1. Images store the 2336 bytes after the sync
+ * and header: 8 byte subheader, 2048 bytes of data, EDC, P and Q parity. The header is
+ * excluded from the parity in Mode 2 (taken as zeros). */
+#define M2 2336
+static void make_m2f1_sector(uint8_t* out, const uint8_t* data) {
+    ecc_init();
+    uint8_t raw[RAW];
+    memset(raw, 0, 16);                       /* header counts as zero for the parity */
+    static const uint8_t sub[8] = { 0, 0, 0x08, 0, 0, 0, 0x08, 0 };   /* submode: data */
+    memcpy(raw + 16, sub, 8);
+    memcpy(raw + 24, data, SECTOR);
+    uint32_t edc = edc_compute(raw + 16, 8 + SECTOR);
+    raw[2072] = (uint8_t)edc; raw[2073] = (uint8_t)(edc >> 8); raw[2074] = (uint8_t)(edc >> 16); raw[2075] = (uint8_t)(edc >> 24);
+    ecc_block(raw + 12, 86, 24, 2, 86, raw + 2076);   /* P */
+    ecc_block(raw + 12, 52, 43, 86, 88, raw + 2248);  /* Q */
+    memcpy(out, raw + 16, M2);
+}
+/* An empty Mode 2 Form 2 sector: used for the pregap and the run-out of the data track. */
+static void make_m2f2_empty(uint8_t* out) {
+    ecc_init();
+    memset(out, 0, M2);
+    static const uint8_t sub[8] = { 0, 0, 0x20, 0, 0, 0, 0x20, 0 };   /* submode: form 2 */
+    memcpy(out, sub, 8);
+    uint32_t edc = edc_compute(out, M2 - 4);
+    out[M2 - 4] = (uint8_t)edc; out[M2 - 3] = (uint8_t)(edc >> 8); out[M2 - 2] = (uint8_t)(edc >> 16); out[M2 - 1] = (uint8_t)(edc >> 24);
+}
+
 /* ---------------- track writer ---------------- */
+enum { TRK_ISO = 0, TRK_MODE1_RAW = 1, TRK_MODE2_2336 = 2 };
 typedef struct {
     FILE* f;
     uint32_t lba;      /* absolute LBA of next sector */
-    int raw;
+    int raw;           /* TRK_* sector format */
     uint64_t bytes;
 } Track;
 
 static int track_put(Track* t, const uint8_t* data) {
-    if (t->raw) {
+    if (t->raw == TRK_MODE1_RAW) {
         uint8_t rs[RAW];
         make_raw_sector(rs, data, t->lba);
         if (fwrite(rs, 1, RAW, t->f) != RAW) return -1;
         t->bytes += RAW;
+    } else if (t->raw == TRK_MODE2_2336) {
+        uint8_t ms[M2];
+        make_m2f1_sector(ms, data);
+        if (fwrite(ms, 1, M2, t->f) != M2) return -1;
+        t->bytes += M2;
     } else {
         if (fwrite(data, 1, SECTOR, t->f) != SECTOR) return -1;
         t->bytes += SECTOR;
@@ -294,7 +328,7 @@ static int write_gdi(BuildContext* ctx, const char* outPath, const uint8_t* ip, 
         "Do not distribute it.\r\n";
     DiscFile rd = { "README.TXT", NULL, (const uint8_t*)readme, (uint32_t)(sizeof(readme) - 1) };
     Track t = {0};
-    t.raw = 1; t.lba = 0;
+    t.raw = TRK_MODE1_RAW; t.lba = 0;
     t.f = fopen(p1, "wb");
     if (!t.f) { build_log(ctx, "error: cannot create %s", p1); return -1; }
     if (write_iso(ctx, &t, NULL, 0, &rd, 1, volName, 300, 0.85, 0.0)) { fclose(t.f); return -1; }
@@ -310,7 +344,7 @@ static int write_gdi(BuildContext* ctx, const char* outPath, const uint8_t* ip, 
     uint32_t t2lba = t1len + 150;
 
     /* Track 3: high-density area with IP.BIN + game files */
-    t.raw = 1; t.lba = 45000; t.bytes = 0;
+    t.raw = TRK_MODE1_RAW; t.lba = 45000; t.bytes = 0;
     t.f = fopen(p3, "wb");
     if (!t.f) { build_log(ctx, "error: cannot create %s", p3); return -1; }
     if (write_iso(ctx, &t, ip, ipSize, files, fileCount, volName, 0, 0.85, 0.14)) { fclose(t.f); return -1; }
@@ -325,10 +359,325 @@ static int write_gdi(BuildContext* ctx, const char* outPath, const uint8_t* ip, 
     return 0;
 }
 
+/* ================= CD-R (self-boot) images =================
+ *
+ * A Dreamcast boots a CD-R through the MIL-CD path: the disc has two sessions, an audio track in
+ * the first and a Mode 2 Form 1 data track in the second. The data track starts at the LBA the
+ * drive reports as the start of the second session; after a 4 second audio track written
+ * track-at-once that is LBA 11702 on every drive, so the ISO9660 volume (and IP.BIN in its
+ * system area) is built for that address. When the BIOS boots a CD-R it unscrambles
+ * 1ST_READ.BIN while loading it, so the file has to be stored scrambled. */
+
+#define CDR_DATA_LBA     11702
+#define CDR_AUDIO_LEN    302      /* sectors in the audio track (300 + 2 run-out), as burned */
+#define CDR_PREGAP       150
+#define CDR_MIN_TRACK    302
+
+/* The boot loader's scrambling, applied in reverse: the file is cut into chunks of 2 MB, then
+   ever smaller powers of two down to 32 bytes; inside a chunk, 32-byte slices are permuted by a
+   small LCG seeded with the file size. */
+typedef struct { uint32_t seed; } ScrRng;
+static uint32_t scr_next(ScrRng* r) { r->seed = (r->seed * 2109u + 9273u) & 0x7fffu; return (r->seed + 0xc000u) & 0xffffu; }
+static uint8_t* scramble_boot(const uint8_t* src, uint32_t size) {
+    uint8_t* dst = (uint8_t*)malloc(size ? size : 1);
+    int32_t* idx = (int32_t*)malloc(sizeof(int32_t) * (2048 * 1024 / 32));
+    if (!dst || !idx) { free(dst); free(idx); return NULL; }
+    ScrRng rng = { size & 0xffffu };
+    uint32_t in = 0, out = 0, left = size;
+    for (uint32_t chunk = 2048 * 1024; chunk >= 32; chunk >>= 1) {
+        while (left >= chunk) {
+            int32_t n = (int32_t)(chunk / 32);
+            for (int32_t i = 0; i < n; i++) idx[i] = i;
+            for (int32_t i = n - 1; i >= 0; i--) {
+                int32_t x = (int32_t)((scr_next(&rng) * (uint32_t)i) >> 16);
+                int32_t t = idx[i]; idx[i] = idx[x]; idx[x] = t;
+                /* slice idx[i] of the chunk is stored next */
+                memcpy(dst + out, src + in + (size_t)32 * idx[i], 32);
+                out += 32;
+            }
+            in += chunk; left -= chunk;
+        }
+    }
+    if (left) memcpy(dst + out, src + in, left);
+    free(idx);
+    return dst;
+}
+
+/* Replaces 1ST_READ.BIN in the file list with its scrambled copy (caller frees *owned). */
+static DiscFile* files_for_cdr(BuildContext* ctx, const DiscFile* files, int fileCount, uint8_t** owned) {
+    *owned = NULL;
+    DiscFile* list = (DiscFile*)malloc(sizeof(DiscFile) * (size_t)(fileCount ? fileCount : 1));
+    if (!list) return NULL;
+    memcpy(list, files, sizeof(DiscFile) * (size_t)fileCount);
+    for (int i = 0; i < fileCount; i++) {
+        if (strcmp(list[i].isoName, "1ST_READ.BIN")) continue;
+        if (!list[i].mem) { build_log(ctx, "internal error: boot file must be in memory"); free(list); return NULL; }
+        *owned = scramble_boot(list[i].mem, list[i].memSize);
+        if (!*owned) { free(list); return NULL; }
+        list[i].mem = *owned;
+    }
+    return list;
+}
+
+/* --- DiscJuggler (.cdi, version 3.5) image ---
+ * Track data comes first, each track stored with its pregap: the audio track as 2352-byte
+ * sectors, the data track as 2336-byte Mode 2 sectors. The track/session descriptors follow at
+ * the end of the file; its last 4 bytes give the descriptor size. This is the same layout the
+ * usual Dreamcast self-boot tools write, which DiscJuggler, ImgBurn, Alcohol and the emulators
+ * all read. */
+typedef struct { uint8_t* p; size_t n, cap; } Buf;
+static void b_put(Buf* b, const void* d, size_t n) {
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 256; b->p = (uint8_t*)realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, d, n); b->n += n;
+}
+static void b_zero(Buf* b, size_t n) { uint8_t z[64] = {0}; while (n) { size_t k = n > 64 ? 64 : n; b_put(b, z, k); n -= k; } }
+static void b_u8(Buf* b, uint32_t v) { uint8_t x = (uint8_t)v; b_put(b, &x, 1); }
+static void b_u16(Buf* b, uint32_t v) { uint8_t x[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; b_put(b, x, 2); }
+static void b_u32(Buf* b, uint32_t v) { uint8_t x[4]; le32(x, v); b_put(b, x, 4); }
+static void b_ff(Buf* b, size_t n) { while (n--) b_u8(b, 0xff); }
+
+/* Common start of every descriptor: two track marks, an image-file name and the fields
+   DiscJuggler 4 adds before the track geometry. */
+static void cdi_desc_start(Buf* b, const char* imageName) {
+    static const uint8_t mark[10] = { 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
+    b_put(b, mark, 10); b_put(b, mark, 10);
+    b_u16(b, 0x00ab); b_u16(b, 0x0210);
+    size_t nl = strlen(imageName); if (nl > 255) nl = 255;
+    b_u8(b, (uint32_t)nl); b_put(b, imageName, nl);
+    b_zero(b, 11); b_u32(b, 2);            /* medium: CD-R */
+    b_zero(b, 4); b_u32(b, 0x80000000u);  /* extended (DiscJuggler 4) fields follow */
+    b_u32(b, 360000);                     /* medium capacity in sectors: 80 min */
+    b_u32(b, 0x00980000u);
+}
+
+/* Track geometry and parameters (195 bytes incl. the session trailer bytes that follow). */
+typedef struct {
+    uint32_t pregap, length, mode, session, startLba, sectorSizeCode, trackType;
+} CdiTrack;
+static void cdi_track(Buf* b, const CdiTrack* t) {
+    uint32_t total = t->pregap + t->length;
+    b_u16(b, 2);
+    b_u32(b, t->pregap);
+    b_u32(b, t->length);
+    b_zero(b, 6);
+    b_u32(b, t->mode);                    /* 0 audio, 2 Mode 2 */
+    b_zero(b, 4); b_u32(b, t->session); b_zero(b, 4);
+    b_u32(b, t->startLba);
+    b_u32(b, total);
+    b_zero(b, 16);
+    b_u32(b, t->sectorSizeCode);          /* 0: 2048, 1: 2336, 2: 2352 */
+    b_u32(b, t->trackType);               /* 0 audio, 4 data */
+    b_u8(b, 0); b_u32(b, total);          /* total again (unaligned) */
+    b_zero(b, 0x5a - 0x45);
+    b_ff(b, 8);
+    b_u32(b, 1); b_u32(b, 0x80); b_u32(b, 2); b_u32(b, 0x10);   /* audio parameters: 2 ch, 16 bit */
+    b_u16(b, 44100);                      /* sample rate */
+    b_zero(b, 0xa0 - 0x74);
+    b_ff(b, 4);
+    b_zero(b, 0xb0 - 0xa4);
+}
+
+static int cdi_write_trailer(FILE* f, const char* imageName, const char* volName, uint32_t dataLen, uint64_t tracksBytes) {
+    Buf b = {0};
+    b_u16(&b, 2);                       /* sessions */
+    b_u16(&b, 1);                       /* tracks in session 1 */
+    b_u32(&b, 0);
+    /* session 1: audio track */
+    cdi_desc_start(&b, imageName);
+    CdiTrack a = { CDR_PREGAP, CDR_AUDIO_LEN, 0, 0, 0, 2, 0 };
+    cdi_track(&b, &a);
+    b_zero(&b, 13);                     /* end of session 1 */
+    b_u16(&b, 1);                       /* tracks in session 2 */
+    b_u32(&b, 0);
+    /* session 2: data track */
+    cdi_desc_start(&b, imageName);
+    CdiTrack d = { CDR_PREGAP, dataLen, 2, 1, CDR_DATA_LBA, 1, 4 };
+    cdi_track(&b, &d);
+    b_u32(&b, 2); b_zero(&b, 4); b_u32(&b, CDR_DATA_LBA); b_zero(&b, 7);   /* end of session 2 */
+    /* disc descriptor */
+    cdi_desc_start(&b, imageName);
+    b_u32(&b, CDR_DATA_LBA + CDR_PREGAP + dataLen);   /* total sectors used (lead-out) */
+    size_t vl = strlen(volName); if (vl > 255) vl = 255;
+    b_u8(&b, (uint32_t)vl); b_put(&b, volName, vl);
+    {
+        uint8_t tail[42] = {0};
+        tail[1] = 1; tail[5] = 1;
+        le32(tail + 0x26, 0x80000006u);  /* image version 3.5 */
+        b_put(&b, tail, sizeof tail);
+    }
+    b_u32(&b, (uint32_t)(b.n + 4));     /* descriptor size: header is at file size - this */
+    (void)tracksBytes;
+    int ok = fwrite(b.p, 1, b.n, f) == b.n;
+    free(b.p);
+    return ok ? 0 : -1;
+}
+
+static const char* base_name(const char* p) {
+    const char* s = p;
+    for (const char* c = p; *c; c++) if (*c == '/' || *c == '\\') s = c + 1;
+    return s;
+}
+
+static int write_cdi(BuildContext* ctx, const char* outPath, const uint8_t* ip, size_t ipSize,
+                     const DiscFile* files, int fileCount, const char* volName) {
+    uint8_t* scr = NULL;
+    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr);
+    if (!list) return -1;
+    FILE* f = fopen(outPath, "wb");
+    if (!f) { build_log(ctx, "error: cannot create %s", outPath); free(list); free(scr); return -1; }
+    int rc = -1;
+    uint8_t sec[M2];
+    /* session 1: silent audio track, stored with its 2 s pregap */
+    {
+        uint8_t zero[RAW]; memset(zero, 0, RAW);
+        for (int i = 0; i < CDR_PREGAP + CDR_AUDIO_LEN; i++) if (fwrite(zero, 1, RAW, f) != RAW) goto ioerr;
+    }
+    /* session 2: data track pregap, the ISO volume, run-out */
+    make_m2f2_empty(sec);
+    for (int i = 0; i < CDR_PREGAP; i++) if (fwrite(sec, 1, M2, f) != M2) goto ioerr;
+    Track t = {0};
+    t.f = f; t.raw = TRK_MODE2_2336; t.lba = CDR_DATA_LBA;
+    if (write_iso(ctx, &t, ip, ipSize, list, fileCount, volName, CDR_MIN_TRACK - 2, 0.85, 0.14)) goto out;
+    make_m2f2_empty(sec);
+    for (int i = 0; i < 2; i++) { if (fwrite(sec, 1, M2, f) != M2) goto ioerr; t.lba++; }
+    uint32_t dataLen = t.lba - CDR_DATA_LBA;
+    uint64_t discBytes = (uint64_t)dataLen * SECTOR;
+    if (CDR_DATA_LBA + CDR_PREGAP + dataLen > 359849u) {
+        build_log(ctx, "error: the game data (%.0f MB) does not fit on an 80 minute CD-R", discBytes / 1048576.0);
+        goto out;
+    }
+    if (cdi_write_trailer(f, base_name(outPath), volName, dataLen, 0)) goto ioerr;
+    ctx->stats.discBytes = discBytes;
+    build_log(ctx, "Wrote %s (CD-R image, %.1f MB of data; fits on a 700 MB / 80 min CD-R)", outPath, discBytes / 1048576.0);
+    rc = 0;
+    goto out;
+ioerr:
+    build_log(ctx, "error: I/O error while writing %s", outPath);
+out:
+    if (fclose(f) && rc == 0) { build_log(ctx, "error: I/O error while writing %s", outPath); rc = -1; }
+    free(list); free(scr);
+    return rc;
+}
+
+/* --- burning kit for macOS / Linux (cdrecord) ---
+ * audio.raw (4 s of silence) and data.iso (2048-byte sectors, built for the second session's
+ * start LBA), plus a script that burns both sessions. */
+static const char kBurnScript[] =
+"#!/bin/sh\n"
+"# Burns UNDERTALE for Dreamcast to a CD-R as a self-booting disc (macOS and Linux).\n"
+"# Needs cdrecord: macOS: brew install cdrtools   Debian/Ubuntu: sudo apt install wodim\n"
+"# Usage: sh burn-cdr.sh [device]   (Linux default /dev/sr0, macOS default IODVDServices)\n"
+"set -e\n"
+"cd \"$(dirname \"$0\")\"\n"
+"MSINFO_EXPECTED=\"0,%u\"\n"
+"SPEED=\"${SPEED:-4}\"\n"
+"if command -v cdrecord >/dev/null 2>&1; then CDR=cdrecord\n"
+"elif command -v wodim >/dev/null 2>&1; then CDR=wodim\n"
+"else\n"
+"  echo \"cdrecord was not found.\"\n"
+"  echo \"  macOS:  install Homebrew (https://brew.sh), then: brew install cdrtools\"\n"
+"  echo \"  Linux:  sudo apt install wodim   (or your distribution's cdrtools/cdrkit package)\"\n"
+"  exit 1\n"
+"fi\n"
+"OS=$(uname -s)\n"
+"if [ -n \"$1\" ]; then DEV=\"$1\"; elif [ \"$OS\" = Darwin ]; then DEV=IODVDServices; else DEV=/dev/sr0; fi\n"
+"SUDO=\"\"; if [ \"$(id -u)\" != 0 ]; then SUDO=sudo; fi\n"
+"unmount_disc() {\n"
+"  # macOS mounts the disc between the two sessions; cdrecord needs it unmounted\n"
+"  if [ \"$OS\" = Darwin ]; then\n"
+"    for d in $(diskutil list | awk '/CD_partition_scheme|CD_DA|cddafs/ {print $NF}' | grep '^disk' | sort -u); do diskutil unmountDisk \"$d\" >/dev/null 2>&1 || true; done\n"
+"  fi\n"
+"}\n"
+"echo \"Insert a blank CD-R (good quality, 700 MB / 80 min). Burning at ${SPEED}x on $DEV with $CDR.\"\n"
+"echo \"Step 1/2: audio session\"\n"
+"unmount_disc\n"
+"$SUDO $CDR dev=\"$DEV\" speed=\"$SPEED\" -tao -multi -audio audio.raw\n"
+"sleep 5\n"
+"unmount_disc\n"
+"MSINFO=$($SUDO $CDR dev=\"$DEV\" -msinfo | tail -n 1 | tr -d ' \\r')\n"
+"if [ \"$MSINFO\" != \"$MSINFO_EXPECTED\" ]; then\n"
+"  echo \"This drive reports the second session at $MSINFO, but data.iso was built for $MSINFO_EXPECTED.\"\n"
+"  echo \"Rebuild the burning files for this drive with the command-line builder:\"\n"
+"  echo \"  utdc-builder-cli <Undertale folder> UNDERTALE.cdi --burn-kit --msinfo ${MSINFO#*,}\"\n"
+"  echo \"then run this script again with a new CD-R.\"\n"
+"  exit 1\n"
+"fi\n"
+"echo \"Step 2/2: data session\"\n"
+"unmount_disc\n"
+"$SUDO $CDR dev=\"$DEV\" speed=\"$SPEED\" -tao -xa data.iso\n"
+"echo \"Done. The disc boots on Dreamcast consoles that support CD-R (MIL-CD), most made before late 2000.\"\n";
+
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR_IMPL(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define MKDIR_IMPL(p) mkdir(p, 0755)
+#endif
+
+static int write_burn_kit(BuildContext* ctx, const char* outPath, uint32_t dataLba, const uint8_t* ip, size_t ipSize,
+                          const DiscFile* files, int fileCount, const char* volName) {
+    char dir[1024], p[1100];
+    path_join_dir(dir, sizeof dir, outPath, "burn-kit");
+    MKDIR_IMPL(dir);
+    uint8_t* scr = NULL;
+    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr);
+    if (!list) return -1;
+    int rc = -1;
+    FILE* f;
+    snprintf(p, sizeof p, "%s/audio.raw", dir);
+    if (!(f = fopen(p, "wb"))) goto cant;
+    { uint8_t z[RAW]; memset(z, 0, RAW); for (int i = 0; i < 300; i++) fwrite(z, 1, RAW, f); }
+    if (fclose(f)) goto cant;
+    snprintf(p, sizeof p, "%s/data.iso", dir);
+    if (!(f = fopen(p, "wb"))) goto cant;
+    Track t = {0};
+    t.f = f; t.raw = TRK_ISO; t.lba = dataLba;
+    if (write_iso(ctx, &t, ip, ipSize, list, fileCount, volName, CDR_MIN_TRACK - 2, 0.99, 0.0)) { fclose(f); goto out; }
+    if (fclose(f)) goto cant;
+    snprintf(p, sizeof p, "%s/burn-cdr.sh", dir);
+    if (!(f = fopen(p, "wb"))) goto cant;
+    fprintf(f, kBurnScript, dataLba);
+    if (fclose(f)) goto cant;
+    snprintf(p, sizeof p, "%s/README.txt", dir);
+    if ((f = fopen(p, "wb"))) {
+        fprintf(f,
+            "Burning UNDERTALE for Dreamcast on macOS or Linux\r\n"
+            "=================================================\r\n\r\n"
+            "1. Copy this burn-kit folder to the Mac or Linux PC with the CD burner.\r\n"
+            "2. Install cdrecord:\r\n"
+            "     macOS: install Homebrew from https://brew.sh, then run:  brew install cdrtools\r\n"
+            "     Linux: sudo apt install wodim   (or your distribution's cdrtools/cdrkit)\r\n"
+            "3. Open a terminal in this folder and run:  sh burn-cdr.sh\r\n"
+            "   It burns two sessions: a short silent audio track, then the game data.\r\n"
+            "   Optional: SPEED=8 sh burn-cdr.sh  (default 4x; slow burns read best on a Dreamcast)\r\n"
+            "   Linux with several drives:  sh burn-cdr.sh /dev/sr1\r\n\r\n"
+            "data.iso is built for a second session starting at LBA %u. The script checks what your drive\r\n"
+            "reports after the first session and stops if it differs, before writing any game data.\r\n\r\n"
+            "Generated from your own copy of the game. Do not distribute.\r\n", dataLba);
+        fclose(f);
+    }
+    build_log(ctx, "Wrote %s (audio.raw, data.iso, burn-cdr.sh for burning on macOS/Linux)", dir);
+    rc = 0;
+    goto out;
+cant:
+    build_log(ctx, "error: cannot write %s", p);
+out:
+    free(list); free(scr);
+    return rc;
+}
+
 int disc_write(BuildContext* ctx, DiscFormat fmt, const char* outPath,
                const uint8_t* ipBin, size_t ipSize,
                const DiscFile* files, int fileCount, const char* volumeName) {
     if (fmt == DISC_FORMAT_GDI) return write_gdi(ctx, outPath, ipBin, ipSize, files, fileCount, volumeName);
-    build_log(ctx, "error: CDI output is not available in this build, use GDI");
+    if (fmt == DISC_FORMAT_CDI) return write_cdi(ctx, outPath, ipBin, ipSize, files, fileCount, volumeName);
+    build_log(ctx, "error: unknown disc format");
     return -1;
+}
+
+int disc_write_burn_kit(BuildContext* ctx, const char* outPath, uint32_t msinfo,
+                        const uint8_t* ipBin, size_t ipSize,
+                        const DiscFile* files, int fileCount, const char* volumeName) {
+    return write_burn_kit(ctx, outPath, msinfo ? msinfo : CDR_DATA_LBA, ipBin, ipSize, files, fileCount, volumeName);
 }

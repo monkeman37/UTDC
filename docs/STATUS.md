@@ -39,7 +39,7 @@
 | Area | Detail |
 |---|---|
 | Surfaces | `surface_set_target` draws are skipped and `draw_surface` is a no-op. Undertale draws into a user surface only in the fake-crash screen after the Flowey fight (random noise), which therefore stays black. Screen snapshots (`sprite_create_from_surface` / `sprite_create_from_screen`) are supported but read the previous frame. |
-| CDI output | Only GDI is written. CD-R users need a DiscJuggler CDI (data/data, scrambled 1ST_READ.BIN, MSINFO-adjusted ISO). |
+| CD-R output | `.cdi` (DiscJuggler 3.5, audio/data, data session at LBA 11702, scrambled 1ST_READ.BIN) and an optional cdrecord burn kit for macOS/Linux. Boots in Flycast; not yet burned and tested on a real console. |
 | Real hardware | Untested. GD-ROM seek times are much higher than in emulators; texture pages are sector-aligned and read in one request, but room loads may hitch longer. |
 | Redream | Untested (GDI with raw 2352-byte data tracks should load). |
 | Monster dust | Large monsters dissolving (e.g. Vulkin) still cost ~3 frames of 75-100 ms on the Dreamcast build (thousands of particle instances); catch-up frames keep the timing. |

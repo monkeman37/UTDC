@@ -15,6 +15,8 @@ typedef struct {
     const char* gameDir;     /* folder containing data.win and the .ogg files */
     const char* outPath;     /* .gdi or .cdi path */
     DiscFormat  format;
+    int         burnKit;     /* also write audio.raw + data.iso + burn script (macOS/Linux) */
+    uint32_t    msinfo;      /* second-session start LBA for the burn kit (0 = 11702) */
     int         musicRate;   /* Hz for streamed music, default 44100 (same as the PC version) */
     int         sfxRate;     /* max Hz for sound effects, default 44100 */
     const char* tempDir;     /* scratch folder; defaults next to outPath */
@@ -69,6 +71,10 @@ typedef struct {
 int disc_write(BuildContext* ctx, DiscFormat fmt, const char* outPath,
                const uint8_t* ipBin, size_t ipSize,
                const DiscFile* files, int fileCount, const char* volumeName);
+
+int disc_write_burn_kit(BuildContext* ctx, const char* outPath, uint32_t msinfo,
+                        const uint8_t* ipBin, size_t ipSize,
+                        const DiscFile* files, int fileCount, const char* volumeName);
 
 /* Payload embedded into the builder at compile time (see payload/) */
 extern const uint8_t utdc_payload_1st_read[];

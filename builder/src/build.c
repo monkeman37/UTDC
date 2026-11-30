@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "build.h"
+#include "win_crash.h"
 #include "datawin.h"
 
 #include <stdarg.h>
@@ -26,6 +27,7 @@ void build_log(BuildContext* ctx, const char* fmt, ...) {
 void build_progress(BuildContext* ctx, double fraction, const char* fmt, ...) {
     char buf[512];
     va_list va; va_start(va, fmt); vsnprintf(buf, sizeof buf, fmt, va); va_end(va);
+    win_crash_stage(fmt);
     if (ctx->progress) ctx->progress(ctx->user, fraction, buf);
 }
 
@@ -108,6 +110,8 @@ int utdc_build(BuildContext* ctx, const BuildOptions* opts) {
         if (utdc_payload_1st_read_size < 1024) build_log(ctx, "warning: this builder has no Dreamcast runner embedded (development build)");
         if (disc_write(ctx, opts->format, opts->outPath, utdc_payload_ip_bin, utdc_payload_ip_bin_size,
                        files, fileCount, "UNDERTALE_DC")) goto out;
+        if (opts->burnKit && disc_write_burn_kit(ctx, opts->outPath, opts->msinfo, utdc_payload_ip_bin, utdc_payload_ip_bin_size,
+                                                 files, fileCount, "UNDERTALE_DC")) goto out;
     }
     build_progress(ctx, 1.0, "Done");
     rc = 0;

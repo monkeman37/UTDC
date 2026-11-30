@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(utdc_builder C RC)
 
-set(UTDC_VERSION "0.1.2" CACHE STRING "Version string")
+set(UTDC_VERSION "0.1.3" CACHE STRING "Version string")
 set(UTDC_PAYLOAD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runner/build-dc" CACHE PATH "Folder with 1ST_READ.BIN and IP.BIN")
 
 set(CMAKE_C_STANDARD 99)
@@ -25,7 +25,7 @@ add_custom_command(
   COMMENT "Embedding Dreamcast runner payload")
 
 set(CORE_SRC
-  src/build.c src/datawin.c src/textures.c src/vq.c src/audio.c src/disc.c src/impl.c
+  src/build.c src/win_crash.c src/datawin.c src/textures.c src/vq.c src/audio.c src/disc.c src/impl.c
   third_party/miniz/miniz.c third_party/miniz/miniz_tdef.c third_party/miniz/miniz_tinfl.c
   third_party/lz4/lz4.c third_party/lz4/lz4hc.c
   ${PAYLOAD_C})
@@ -45,7 +45,7 @@ if(WIN32)
   add_executable(UTDC-Wizard WIN32 src/win_main.c src/wizard.rc)
   target_link_libraries(UTDC-Wizard utdc_core comctl32 shell32 ole32 comdlg32)
   if(MINGW)
-    target_link_options(UTDC-Wizard PRIVATE -static -municode)
-    target_link_options(utdc-builder-cli PRIVATE -static)
+    target_link_options(UTDC-Wizard PRIVATE -static -municode -Wl,--stack,16777216)
+    target_link_options(utdc-builder-cli PRIVATE -static -Wl,--stack,16777216)
   endif()
 endif()

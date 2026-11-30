@@ -20,9 +20,15 @@ You need your own copy of UNDERTALE (the PC version: the folder that contains
 1. Download `UTDC-Wizard.exe`.
 2. Run it and pick your UNDERTALE folder.
 3. Pick where to save `UNDERTALE.gdi`.
-4. Press *Build* (about a minute).
+4. Choose what you'll play on: an emulator or GDEMU (`.gdi`), or a burned CD-R (`.cdi`).
+5. Press *Build* (about a minute).
 
-Prefer the command line? Use `utdc-builder-cli.exe "C:\...\Undertale" out\UNDERTALE.gdi`.
+Prefer the command line? Use `utdc-builder-cli.exe "C:\...\Undertale" out\UNDERTALE.gdi`
+(or `out\UNDERTALE.cdi` for a CD-R image).
+
+If the wizard closes right away with a short security notice, Windows' **Smart App
+Control** or SmartScreen blocked it because the exe is new and unsigned. See
+*Windows blocks the builder* below.
 
 ### Linux
 
@@ -59,6 +65,37 @@ The macOS build has not been tested yet.
 You get `UNDERTALE.gdi` plus `track01.bin`, `track02.raw` and `track03.bin`
 (~450 MB); keep them together. Open the `.gdi` in **Flycast** or **Redream**,
 or copy the folder to a **GDEMU / MODE** SD card for a real Dreamcast.
+
+### Burning a CD-R
+
+Choose the CD-R option in the wizard, or give the command-line builder an output
+name ending in `.cdi`. It writes `UNDERTALE.cdi` (~460 MB), a self-booting image.
+
+- **Windows:** burn it with DiscJuggler, or with ImgBurn after installing ImgBurn's
+  Padus CDI plugin (*Write image file to disc*). Use a good-quality 700 MB CD-R
+  at 4x–8x.
+- **macOS / Linux (optional):** tick *Also make files for burning on a Mac or
+  Linux PC* (command line: `--burn-kit`). This adds a `burn-kit` folder with
+  `audio.raw`, `data.iso` and `burn-cdr.sh`. Copy it to the Mac/Linux PC, install
+  cdrecord (`brew install cdrtools` on macOS, `sudo apt install wodim` on
+  Debian/Ubuntu) and run `sh burn-cdr.sh`. It burns both sessions and checks that
+  the drive put the second session where `data.iso` expects it (LBA 11702) before
+  writing the game data. For a drive that reports another position, rebuild with
+  `--burn-kit --msinfo <LBA>`.
+
+The console must support CD-R discs (MIL-CD). Most Dreamcasts made before late
+2000 do; later ones don't. CD-RW discs generally don't work.
+
+### Windows blocks the builder
+
+Windows 11's Smart App Control and SmartScreen block unsigned programs they
+haven't seen before. The builders aren't code-signed, so every new version starts
+with no reputation. If you see *Windows protected your PC*, choose *More info →
+Run anyway*. Smart App Control gives no such option. It shows a brief notice
+and the program just closes. You can check whether it's on under Windows Security →
+*App & browser control* → *Smart App Control*. Alternatives: build on Linux, or
+in WSL with `utdc-builder-cli-linux`. If the builder really crashes, it writes
+`utdc-crash.txt` next to the exe. Please attach that file to a bug report.
 
 ## Controls
 
@@ -117,8 +154,8 @@ through all 336 rooms and all 113 battle groups (see
 - story events that close or restart the game, window shakes and clock-based events work
 
 Known gaps (see [docs/STATUS.md](docs/STATUS.md)): drawing into GameMaker
-user surfaces (only the static on one fake-crash screen), CDI output for
-CD-Rs, and testing on real hardware / Redream.
+user surfaces (only the static on one fake-crash screen), and testing on real
+hardware (including burned CD-Rs) and Redream.
 
 ## Building everything from source
 
