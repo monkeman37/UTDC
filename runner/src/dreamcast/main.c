@@ -15,9 +15,11 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <kos.h>
+#include <dc/cdrom.h>
 #include <dc/pvr.h>
 #include <dc/video.h>
 #include <dc/biosfont.h>
+#include <dc/syscalls.h>
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
 #include <dc/maple/keyboard.h>
@@ -152,14 +154,57 @@ static void chooseRefreshRate(const char* title) {
     logInfo("DC: video %u Hz (PAL console)\n", (unsigned) g_refreshHz);
 }
 
-/* ===[ pre-PVR text screen using the BIOS font ]=== */
+/* ===[ pre-PVR text screen using the BIOS font ]===
+ * The BIOS font is in the boot ROM on the G1 bus, which the GD-ROM drive's DMA also uses. The BIOS
+ * refuses the font lock while a GD-ROM command is in progress, and KallistiOS reads files through
+ * DMA streams that stay open between fs_read calls, so drawing from the ROM during loading waited
+ * forever on real hardware (black screen after the 50/60 Hz choice; emulators always grant the
+ * lock). The ASCII glyphs are copied to RAM once at boot, before any disc access, and all text is
+ * drawn from that copy. */
+#define GLYPH_W BFONT_THIN_WIDTH
+#define GLYPH_H BFONT_HEIGHT
+#define GLYPH_BYTES (GLYPH_W * GLYPH_H / 8)
+static uint8_t g_glyphs[95][GLYPH_BYTES];   /* ASCII 32..126 */
+static bool g_glyphsReady = false;
+
+static void cacheFont(void) {
+    /* Nothing uses the disc yet, so the lock is free; still don't wait forever (10 s) */
+    for (int tries = 0; syscall_font_lock() != 0; tries++) {
+        if (tries > 1000) { dbglog(DBG_ERROR, "DC: BIOS font locked, text screens stay blank\n"); return; }
+        thd_sleep(10);
+    }
+    for (int c = 33; c < 127; c++) memcpy(g_glyphs[c - 32], bfont_find_char((uint32_t) c), GLYPH_BYTES);
+    syscall_font_unlock();
+    memset(g_glyphs[0], 0, GLYPH_BYTES);    /* space */
+    g_glyphsReady = true;
+}
+
+/* 12x24 1bpp glyph rows packed as in the ROM: 3 bytes per two 12-bit rows, MSB = leftmost pixel */
+static void drawText(uint16_t* fb, int x, int y, const char* str, uint16_t color) {
+    if (!g_glyphsReady || !str) return;
+    for (; *str && x + GLYPH_W <= 640; str++, x += GLYPH_W) {
+        unsigned char c = (unsigned char) *str;
+        if (c < 32 || c > 126) c = '?';
+        const uint8_t* g = g_glyphs[c - 32];
+        for (int row = 0; row < GLYPH_H && y + row < 480; row += 2, g += 3) {
+            uint16_t w0 = (uint16_t) ((g[0] << 4) | (g[1] >> 4));
+            uint16_t w1 = (uint16_t) (((g[1] << 8) & 0xf00) | g[2]);
+            uint16_t* p0 = fb + (y + row) * 640 + x;
+            uint16_t* p1 = p0 + 640;
+            for (int b = 0; b < GLYPH_W; b++) {
+                if (w0 & (0x800 >> b)) p0[b] = color;
+                if (w1 & (0x800 >> b)) p1[b] = color;
+            }
+        }
+    }
+}
+
 static void textScreen(const char* title, const char* line1, const char* line2, float progress) {
     uint16_t* fb = vram_s;
     for (int i = 0; i < 640 * 480; i++) fb[i] = 0;
-    bfont_set_foreground_color(0xFFFFFFFF);
-    if (title) bfont_draw_str(fb + 640 * 160 + 40, 640, 0, title);
-    if (line1) bfont_draw_str(fb + 640 * 220 + 40, 640, 0, line1);
-    if (line2) bfont_draw_str(fb + 640 * 250 + 40, 640, 0, line2);
+    drawText(fb, 40, 160, title, 0xFFFF);
+    drawText(fb, 40, 220, line1, 0xFFFF);
+    drawText(fb, 40, 250, line2, 0xFFFF);
     if (progress >= 0) {
         int w = (int) (560 * progress);
         for (int y = 300; y < 312; y++) for (int x = 0; x < 560; x++) fb[y * 640 + 40 + x] = x < w ? 0xFFFF : 0x4208;
@@ -348,6 +393,11 @@ static void dcSetWindowPosition(int32_t x, int32_t y) {
 static void dcCenterWindow(void) { dcSetWindowPosition(WIN_BASE_X, WIN_BASE_Y); }
 
 int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
+    /* If anything aborts or exits, go back to the Dreamcast menu. KOS's default exit path returns
+       into the BIOS boot code, which leaves a black screen that ignores the lid. */
+    arch_set_exit_path(ARCH_EXIT_MENU);
+    /* Copy the BIOS font to RAM before anything reads the disc (see textScreen) */
+    cacheFont();
     /* KOS starts in 60 Hz; a 50 Hz-only PAL TV can't show that, so switch before drawing anything */
     const bool pal50 = consoleIs50Hz();
     setVideo(pal50);
@@ -541,6 +591,16 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
         prevFrameStart = frameStart;
 
         if (!pollInput(runner)) break;
+        /* Lid opened: back to the Dreamcast menu, as commercial games do (pending VMU writes first) */
+        if ((frameCounter & 15) == 0) {
+            int cdStatus = 0, discType = 0;
+            if (cdrom_get_status(&cdStatus, &discType) == 0 && cdStatus == CD_STATUS_OPEN) {
+                logInfo("DC: lid opened, returning to the menu\n");
+                DcFileSystem_flush(fileSystem);
+                DcFileSystem_waitIdle(fileSystem);
+                arch_menu();
+            }
+        }
         if (playback) InputRecording_processFrame(playback, runner->keyboard, runner->frameCount);
         if (exitFrame >= 0 && runner->frameCount >= exitFrame) {
             /* automated tests: finish any VMU write, then idle so the harness can stop the emulator safely */
