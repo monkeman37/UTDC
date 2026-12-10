@@ -54,6 +54,12 @@ much more than a vblank, so measure speed with the runner's own `fps` lines
 | Data/Data CDI, PAL-M | 60 Hz, no menu |
 | `battle.txt` to frame 3200: Data/Data PAL 50 Hz vs Audio/Data NTSC | identical room changes at identical game frames, fps 30-31 throughout, first battle reached |
 
+0.2.1: with the strict BIOS font lock (see `tests/lrharness/README.md`), 0.2.0
+hangs on a black screen at the second data.win chunk, as reported on a real PAL
+console; 0.2.1 loads and plays to the first battle (PAL 50 Hz, Data/Data) and
+returns to the menu when the tray is opened. No misaligned memory accesses from
+boot to the intro.
+
 The 0.1.3 runner on the same PAL console switches to `640x480IL NTSC` (60 Hz)
 after the BIOS, the cause of no picture on 50 Hz-only PAL TVs.
 

@@ -25,6 +25,7 @@ static const char* g_opts_k[64]; static const char* g_opts_v[64]; static int g_n
 static char g_sysdir[1024] = "/tmp/lrsys";
 static unsigned g_w, g_h; static int g_frame; static double g_fps;
 static int g_pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
+static struct retro_disk_control_callback g_disk; static bool g_haveDisk; static int g_ejectFrame = -1;
 
 typedef struct { int frame, btn, len; } Press;
 static Press g_press[256]; static int g_npress;
@@ -72,6 +73,7 @@ static bool env(unsigned cmd, void* data) {
         if (av->timing.fps != g_fps) { fprintf(stderr, "[harness] frame %d: video timing %.3f Hz\n", g_frame, av->timing.fps); g_fps = av->timing.fps; }
         return true;
     }
+    case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: g_disk = *(struct retro_disk_control_callback*) data; g_haveDisk = true; return true;
     case RETRO_ENVIRONMENT_GET_CAN_DUPE: *(bool*) data = true; return true;
     case RETRO_ENVIRONMENT_SET_GEOMETRY: return true;
     case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS: return false;
@@ -125,6 +127,7 @@ int main(int argc, char** argv) {
     int frames = 600;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--eject") && i + 1 < argc) g_ejectFrame = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sysdir") && i + 1 < argc) snprintf(g_sysdir, sizeof g_sysdir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--opt") && i + 1 < argc) {
             char* kv = argv[++i]; char* eq = strchr(kv, '='); if (!eq) continue; *eq = 0;
@@ -177,7 +180,8 @@ int main(int argc, char** argv) {
     struct retro_system_av_info av; retro_get_system_av_info(&av);
     g_fps = av.timing.fps;
     fprintf(stderr, "[harness] loaded %s, video timing %.3f Hz, GL %u.%u\n", argv[2], av.timing.fps, g_hw.version_major, g_hw.version_minor);
-    for (g_frame = 0; g_frame < frames; g_frame++) { if (g_frame % 50 == 0) { printf("@@frame %d\n", g_frame); } retro_run(); fflush(stdout); }
+    for (g_frame = 0; g_frame < frames; g_frame++) { if (g_frame % 50 == 0) { printf("@@frame %d\n", g_frame); }
+        if (g_frame == g_ejectFrame && g_haveDisk && g_disk.set_eject_state) { g_disk.set_eject_state(true); fprintf(stderr, "[harness] frame %d: tray opened\n", g_frame); } retro_run(); fflush(stdout); }
     fprintf(stderr, "[harness] done after %d frames, last video timing %.3f Hz\n", frames, g_fps);
     fflush(stdout);
     _exit(0);
