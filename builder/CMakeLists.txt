@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
-project(utdc_builder C RC)
+project(utdc_builder C)
+if(WIN32)
+  enable_language(RC)   # wizard.rc: version info and manifest
+endif()
 
-set(UTDC_VERSION "0.1.3" CACHE STRING "Version string")
+set(UTDC_VERSION "0.2.0" CACHE STRING "Version string")
 set(UTDC_PAYLOAD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runner/build-dc" CACHE PATH "Folder with 1ST_READ.BIN and IP.BIN")
 
 set(CMAKE_C_STANDARD 99)

@@ -22,12 +22,35 @@ INPUT.JSN     (test builds only) scripted input
 ```
 
 KallistiOS normally mounts the low-density track only; `toolchain/patches/`
-makes `fs_iso9660` try the high-density area first (falls back for CD-R).
+makes `fs_iso9660` read the high-density area's TOC first when the drive reports a
+GD-ROM (CD-Rs use the normal TOC; the drive isn't asked for a high-density area a CD
+doesn't have). KallistiOS is pinned to one commit in `toolchain/build-toolchain.sh`.
+
+## CD-R layouts (`.cdi`, DiscJuggler 3.5; same as cdi4dc / BootDreams)
+
+Both are two-session discs with Mode 2 Form 1 data tracks and a scrambled
+1ST_READ.BIN (the BIOS unscrambles it when booting a CD). The BIOS boots from the
+last session: IP.BIN in its first 16 sectors, the ISO9660 volume descriptor at +16.
+
+```
+Audio/Data  session 1: audio track, 302 sectors (silence)
+            session 2: data track at LBA 11702: IP.BIN + whole ISO volume (built for 11702)
+Data/Data   session 1: data track at LBA 0: IP.BIN + whole ISO volume (built for LBA 0)
+            session 2: boot header track at LBA (track 1 length + 11400), 300 sectors:
+                       copies of ISO sectors 0-17 (IP.BIN, PVD, terminator); the PVD's
+                       root directory points back into session 1
+```
+
+11400 = lead-out (6750) + next lead-in (4500) + pregap (150). The volume is laid
+out for one start LBA, so an image can't be converted from one layout to the
+other: it has to be built for it.
 
 ## Runner (runner/src/dreamcast)
 
 - **main.c** – boot, BIOS-font loading screen, controller→keyboard mapping,
-  vblank-locked frame pacing (`60 / room_speed` vblanks per frame), stats.
+  50/60 Hz video mode (PAL consoles start at 50 Hz and offer 60 Hz at boot; VGA is
+  60 Hz), vblank-locked frame pacing (`refresh / room_speed` vblanks per frame:
+  2 at 60 Hz, 1-2-2 at 50 Hz, remainder carried over), stats.
 - **dc_renderer.c** – implements Butterscotch's `RendererVtable` on the PVR:
   everything goes to the translucent list with auto-sort disabled so polygons
   composite in GameMaker draw order; vertices go straight to the TA with

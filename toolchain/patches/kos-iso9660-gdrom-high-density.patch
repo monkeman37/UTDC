@@ -1,16 +1,24 @@
---- a/kernel/arch/dreamcast/fs/fs_iso9660.c	2026-11-22 22:40:12.086281595 +0200
-+++ b/kernel/arch/dreamcast/fs/fs_iso9660.c	2026-11-22 22:40:12.101120259 +0200
-@@ -344,11 +344,19 @@
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -344,11 +344,27 @@
          return -1;
      }
  
 -    if((i = cdrom_read_toc(&toc, false)) != 0)
 -        return i;
 +    /* GD-ROM images keep the filesystem in the high-density area (track 3+);
-+       try that first and fall back to the low-density/CD-R layout. */
++       try that first and fall back to the low-density/CD-R layout. Only a
++       GD-ROM has a high-density area: on a CD-ROM/CD-R (MIL-CD, single or
++       multisession) the drive's answer to that TOC request isn't defined, so
++       it isn't asked. The last data track of the last session holds the
++       volume descriptors for both Audio/Data and Data/Data CD-Rs. */
 +    session_base = 0;
-+    if(cdrom_read_toc(&toc, true) == 0)
-+        session_base = cdrom_locate_data_track(&toc);
++    {
++        int status, disc_type = -1;
++        if(cdrom_get_status(&status, &disc_type) == 0 && disc_type == CD_GDROM &&
++           cdrom_read_toc(&toc, true) == 0)
++            session_base = cdrom_locate_data_track(&toc);
++    }
  
 -    if(!(session_base = cdrom_locate_data_track(&toc)))
 -        return -1;

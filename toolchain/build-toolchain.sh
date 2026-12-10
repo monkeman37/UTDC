@@ -27,8 +27,14 @@ fetch $UBU/main/b/binutils/binutils_${BINUTILS_VER}.orig.tar.xz binutils.tar.xz
 fetch $UBU/main/g/gcc-15/gcc-15_${GCC_VER}.orig.tar.gz gcc-pkg.tar.gz
 fetch $UBU/universe/n/newlib/newlib_${NEWLIB_VER}.orig.tar.xz newlib.tar.xz
 
+# KallistiOS is pinned so every build (and the UTDC patches) uses the same sources
+# (the commit the 0.1.x releases were built with).
+KOS_COMMIT=${KOS_COMMIT:-9926b70aeafc8398675caef98813f10d15d8a329}
 if [ ! -d "$KOS" ]; then
-  git clone --depth 1 https://github.com/KallistiOS/KallistiOS "$KOS"
+  git init -q "$KOS"
+  git -C "$KOS" remote add origin https://github.com/KallistiOS/KallistiOS
+  git -C "$KOS" fetch -q --depth 1 origin "$KOS_COMMIT"
+  git -C "$KOS" checkout -q FETCH_HEAD
 fi
 PATCHES=$KOS/utils/kos-chain/patches
 

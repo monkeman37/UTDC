@@ -8,15 +8,17 @@
 
 typedef enum {
     DISC_FORMAT_GDI = 0,   /* GD-ROM image: emulators (Redream, Flycast) and GDEMU/ODEs */
-    DISC_FORMAT_CDI = 1    /* DiscJuggler image: burn to CD-R for real hardware */
+    DISC_FORMAT_CDI = 1,   /* DiscJuggler image, Audio/Data: burn to CD-R for real hardware */
+    DISC_FORMAT_CDI_DATA_DATA = 2  /* DiscJuggler image, Data/Data: game data in session 1, boot
+                                      header in session 2 (no audio track) */
 } DiscFormat;
 
 typedef struct {
     const char* gameDir;     /* folder containing data.win and the .ogg files */
     const char* outPath;     /* .gdi or .cdi path */
     DiscFormat  format;
-    int         burnKit;     /* also write audio.raw + data.iso + burn script (macOS/Linux) */
-    uint32_t    msinfo;      /* second-session start LBA for the burn kit (0 = 11702) */
+    int         burnKit;     /* also write the burn kit (data.iso + audio.raw or header.iso + script) for macOS/Linux */
+    uint32_t    msinfo;      /* second-session start LBA for the Audio/Data burn kit (0 = 11702) */
     int         musicRate;   /* Hz for streamed music, default 44100 (same as the PC version) */
     int         sfxRate;     /* max Hz for sound effects, default 44100 */
     const char* tempDir;     /* scratch folder; defaults next to outPath */
@@ -72,7 +74,7 @@ int disc_write(BuildContext* ctx, DiscFormat fmt, const char* outPath,
                const uint8_t* ipBin, size_t ipSize,
                const DiscFile* files, int fileCount, const char* volumeName);
 
-int disc_write_burn_kit(BuildContext* ctx, const char* outPath, uint32_t msinfo,
+int disc_write_burn_kit(BuildContext* ctx, DiscFormat fmt, const char* outPath, uint32_t msinfo,
                         const uint8_t* ipBin, size_t ipSize,
                         const DiscFile* files, int fileCount, const char* volumeName);
 

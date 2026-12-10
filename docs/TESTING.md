@@ -26,6 +26,37 @@ DC: frame 2239 fps 30 step 1.8ms draw 13.6ms polys 83 pages 9 (loads 15, evictio
 `--overlay` also draws bars on screen: green = 30 fps met, yellow = logic
 time, blue = draw time, white tick = 33 ms budget.
 
+## Headless Flycast (libretro) and PAL tests
+
+`tests/lrharness/` is a small libretro frontend that runs an image in the Flycast
+libretro core without a window (see its README). The 0.2.0 checks:
+
+```sh
+H="EGL_PLATFORM=surfaceless ./lrharness flycast_libretro.so"
+PAL="--opt reicast_region=Europe --opt reicast_broadcast=PAL --opt reicast_cable_type=TV (RGB)"
+$H UNDERTALE.cdi --frames 1300 --opt reicast_hle_bios=enabled $PAL      # menu times out -> 50 Hz
+$H UNDERTALE.cdi --frames 700  --opt reicast_hle_bios=enabled $PAL --press 50:Y:4 --press 75:A:4   # 60 Hz kept
+```
+
+Flycast's libretro options use the `reicast_` prefix. Its broadcast option is
+listed NTSC, PAL, PAL_N, PAL_M but stored by position, so "PAL_N" writes the
+real PAL-M flash value (2) and "PAL_M" writes PAL-N (3). While nothing is drawn
+through the PowerVR (BIOS-font screens, loading), one libretro frame covers
+much more than a vblank, so measure speed with the runner's own `fps` lines
+(emulated time), not with the harness frame count.
+
+| Image / console | Result |
+|---|---|
+| GDI, NTSC | boots, intro at 30 fps |
+| GDI, PAL composite | 50/60 Hz choice, 50 Hz, 30 fps |
+| Audio/Data CDI, NTSC; PAL + VGA cable | boots; VGA stays at 60 Hz without a menu |
+| Data/Data CDI, NTSC; PAL RGB; PAL composite | boots; menu paths: timeout, A, Y+A, Y without confirmation |
+| Data/Data CDI, PAL-M | 60 Hz, no menu |
+| `battle.txt` to frame 3200: Data/Data PAL 50 Hz vs Audio/Data NTSC | identical room changes at identical game frames, fps 30-31 throughout, first battle reached |
+
+The 0.1.3 runner on the same PAL console switches to `640x480IL NTSC` (60 Hz)
+after the BIOS, the cause of no picture on 50 Hz-only PAL TVs.
+
 ## Scripted input
 
 `tests/*.txt` use `wait N`, `tap KEY [N]`, `hold KEY N` (keys: Z X C ENTER UP

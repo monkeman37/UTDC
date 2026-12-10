@@ -17,7 +17,7 @@ static void on_progress(void* u, double f, const char* s) {
 int main(int argc, char** argv) {
     win_crash_install();
     if (argc < 3) {
-        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--burn-kit] [--msinfo LBA] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
+        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--data-data] [--burn-kit] [--msinfo LBA] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
         return 2;
     }
     BuildOptions o = {0};
@@ -28,9 +28,12 @@ int main(int argc, char** argv) {
         size_t l = strlen(o.outPath);
         if (l > 4 && (!strcmp(o.outPath + l - 4, ".cdi") || !strcmp(o.outPath + l - 4, ".CDI"))) o.format = DISC_FORMAT_CDI;
     }
+    int dataData = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--overlay")) { o.overlay = 1; continue; }
         if (!strcmp(argv[i], "--burn-kit")) { o.burnKit = 1; continue; }
+        if (!strcmp(argv[i], "--data-data")) { dataData = 1; continue; }
+        if (!strcmp(argv[i], "--audio-data")) { dataData = 0; continue; }
         if (i + 1 >= argc) break;
         if (!strcmp(argv[i], "--music-rate")) o.musicRate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sfx-rate")) o.sfxRate = atoi(argv[++i]);
@@ -38,6 +41,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--msinfo")) o.msinfo = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--exit-frame")) o.exitFrame = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && o.extraCfgCount < 16) o.extraCfg[o.extraCfgCount++] = argv[++i];
+    }
+    if (dataData) {
+        if (o.format != DISC_FORMAT_CDI) { fprintf(stderr, "--data-data needs an output name ending in .cdi\n"); return 2; }
+        o.format = DISC_FORMAT_CDI_DATA_DATA;
     }
     BuildContext ctx = {0};
     ctx.log = on_log; ctx.progress = on_progress;

@@ -2,6 +2,9 @@
 
 ## Working (verified in Flycast)
 
+- PAL consoles (50 Hz): the runner reads the console's TV standard from the system flash; on PAL/PAL-N consoles with an RGB, composite or S-video cable it stays in 50 Hz PAL (0.1.x switched every console to 60 Hz NTSC, which 50 Hz-only TVs can't show) and offers 60 Hz at boot with a 10 s confirmation. Frame pacing holds frames for 1-2-2 vblanks at 50 Hz, so the game runs at 30 fps. Tested in Flycast as a European console: menu timeout, A (50 Hz), Y+A (60 Hz kept), Y without confirmation (back to 50 Hz), VGA cable (60 Hz, no menu), PAL-M (60 Hz, no menu), and the scripted boot-to-first-battle run at 50 Hz (30 fps, same room changes at the same game frames as NTSC)
+- CD-R images in both layouts: Audio/Data and Data/Data (`--data-data`). Both match what cdi4dc writes for the same ISO (track layout, descriptors and user data; only cdi4dc's filler bytes in the session-2 pregap differ) and boot in Flycast as NTSC and PAL consoles
+
 - Boot from GD-ROM image, loading screen, VMU detection; boot to the intro takes ~10 s (data.win chunks are read with one sector-aligned request each; the per-script bytecode packing reuses one compressor)
 - Full asset pipeline: 6,550 texture items → ~660 PVR pages (256x256, so a frame only keeps the parts of an atlas it uses in VRAM), 264 sound effects, 179 streams (music + long effects), all at the original 44.1 kHz
 - Texture packing keeps every sprite's animation frames together. Photographic, many-coloured sprite frames (Omega Flowey's body parts and attacks; nothing else in the game qualifies) are stored as hardware VQ textures (1/8 of the VRAM, median 30 dB against the original, no visible difference in play); all pixel art, fonts and backgrounds stay lossless
@@ -39,10 +42,11 @@
 | Area | Detail |
 |---|---|
 | Surfaces | `surface_set_target` draws are skipped and `draw_surface` is a no-op. Undertale draws into a user surface only in the fake-crash screen after the Flowey fight (random noise), which therefore stays black. Screen snapshots (`sprite_create_from_surface` / `sprite_create_from_screen`) are supported but read the previous frame. |
-| CD-R output | `.cdi` (DiscJuggler 3.5, audio/data, data session at LBA 11702, scrambled 1ST_READ.BIN) and an optional cdrecord burn kit for macOS/Linux. Boots in Flycast; not yet burned and tested on a real console. |
+| CD-R output | `.cdi` (DiscJuggler 3.5, Audio/Data or Data/Data, scrambled 1ST_READ.BIN) and an optional cdrecord burn kit for macOS/Linux. Boots in Flycast (HLE BIOS, NTSC and PAL settings); not yet burned and tested on a real console. Consoles from the last hardware revision (no MIL-CD) can't boot any CD-R. |
+| PAL hardware | 50 Hz output and pacing tested in Flycast only; the PAL BIOS's own boot checks are not emulated by the HLE BIOS (IP.BIN lists all three regions, JUE). |
 | Real hardware | Untested. GD-ROM seek times are much higher than in emulators; texture pages are sector-aligned and read in one request, but room loads may hitch longer. |
 | Redream | Untested (GDI with raw 2352-byte data tracks should load). |
 | Monster dust | Large monsters dissolving (e.g. Vulkin) still cost ~3 frames of 75-100 ms on the Dreamcast build (thousands of particle instances); catch-up frames keep the timing. |
 | Texture loads | The first time a new attack or background appears, its texture pages are read from disc in that frame: single-frame hitches of 40-270 ms (largest at Asriel's first attacks, which use 1024x1024 pages). Catch-up frames keep the game's timing, but the picture still hitches once. |
 | Later areas | Rooms and battles are swept automatically (entered directly, with random input), not played through in story order. Lowest free RAM seen in the battle sweep: ~1.1 MB. |
-| Wizard on Windows | Built with MinGW and not yet run on Windows; the same builder core is tested on Linux. |
+| Wizard on Windows | Built with MinGW and not yet run on Windows; the same builder core is tested on Linux. 0.2.0 adds a third output choice (Data/Data CD-R). |

@@ -4,8 +4,14 @@
  * AUDIO.BIN are read from the disc, saves live on the first VMU found.
  *
  * Frame pacing: Undertale runs at room_speed 30. The PVR renders at the
- * display's 60 Hz and every game frame is shown for two vblanks; logic for
- * frame N+1 runs while the PVR is still rasterising frame N.
+ * display's refresh rate and every game frame is held for refresh/30 vblanks:
+ * 2 at 60 Hz, alternately 1-2-2 at 50 Hz (PAL), so the game keeps its real
+ * speed on either; logic for frame N+1 runs while the PVR is still
+ * rasterising frame N.
+ *
+ * Video: VGA cables get 640x480 at 60 Hz. On consoles set to a 50 Hz TV
+ * standard (European PAL, PAL-N) the picture starts in 50 Hz PAL; the player
+ * can switch to 60 Hz at boot. Other consoles use 60 Hz (NTSC, PAL-M).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <kos.h>
@@ -39,6 +45,7 @@
 #include "stb_ds.h"
 #include "sweep.h"
 #include <dc/vblank.h>
+#include <dc/flashrom.h>
 
 KOS_INIT_FLAGS(INIT_DEFAULT | INIT_MALLOCSTATS);
 
@@ -75,6 +82,74 @@ void platformLog(const logType type, const char* format, va_list va) {
     vsnprintf(buf, sizeof buf, format, va);
     const char* prefix = type == LOG_TYPE_WARNING ? "W: " : type == LOG_TYPE_ERROR ? "E: " : type == LOG_TYPE_DEBUG ? "D: " : "";
     dbglog(DBG_INFO, "%s%s", prefix, buf);
+}
+
+/* ===[ video mode: 50 / 60 Hz ]=== */
+static uint32_t g_refreshHz = 60;
+
+/* The console's TV standard from the system flash ("broadcast" setting, chosen at the factory for
+   the region): '0' NTSC, '1' PAL, '2' PAL-M (Brazil, 60 Hz), '3' PAL-N (50 Hz). */
+static bool consoleIs50Hz(void) {
+    int start = 0, size = 0;
+    char sys[6] = { 0 };
+    if (flashrom_info(FLASHROM_PT_SYSTEM, &start, &size) == 0 && flashrom_read(start, sys, 5) >= 0) {
+        if (sys[4] == '1' || sys[4] == '3') return true;
+        if (sys[4] == '0' || sys[4] == '2') return false;
+    }
+    return flashrom_get_region() == FLASHROM_REGION_EUROPE;
+}
+
+static void setVideo(bool hz50) {
+    if (vid_check_cable() == CT_VGA) hz50 = false;          /* VGA is always 60 Hz */
+    vid_set_mode(hz50 ? DM_640x480_PAL_IL : DM_640x480, PM_RGB565);
+    g_refreshHz = hz50 ? 50 : 60;
+}
+
+static uint32_t padButtons(void) {
+    maple_device_t* dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+    cont_state_t* st = dev ? (cont_state_t*) maple_dev_status(dev) : nullptr;
+    return st ? st->buttons : 0;
+}
+
+static void waitPadReleased(void) {
+    for (int i = 0; i < 300 && padButtons(); i++) thd_sleep(10);   /* at most 3 s */
+}
+
+static void textScreen(const char* title, const char* line1, const char* line2, float progress);
+
+/* PAL consoles on an RGB/composite/S-video cable: 50 Hz works on every PAL TV, 60 Hz is smoother
+   but needs a TV that accepts 60 Hz. Offered at boot like PAL Dreamcast games do; the picture
+   stays at 50 Hz unless the player picks 60 Hz and confirms it can be seen. */
+static void chooseRefreshRate(const char* title) {
+    setVideo(true);
+    if (g_refreshHz != 50) return;
+    logInfo("DC: 50/60 Hz choice shown\n");
+    waitPadReleased();
+    bool want60 = false;
+    for (int t = 0; t < 1000; t++) {                        /* 10 s, then 50 Hz */
+        char line2[64];
+        snprintf(line2, sizeof line2, "A: 50 Hz      Y: 60 Hz       (50 Hz in %d s)", (1000 - t + 99) / 100);
+        if (t % 10 == 0) textScreen(title, "Display: 50 Hz works on every TV.", line2, -1);
+        uint32_t b = padButtons();
+        if (b & (CONT_A | CONT_START)) break;
+        if (b & (CONT_Y | CONT_X)) { want60 = true; break; }
+        thd_sleep(10);
+    }
+    waitPadReleased();
+    if (!want60) { logInfo("DC: video 50 Hz (PAL)\n"); return; }
+    setVideo(false);
+    logInfo("DC: 60 Hz chosen, waiting for confirmation\n");
+    bool keep = false;
+    for (int t = 0; t < 1000; t++) {                        /* no answer in 10 s: back to 50 Hz */
+        char line2[64];
+        snprintf(line2, sizeof line2, "Press A to keep 60 Hz (back to 50 Hz in %d s)", (1000 - t + 99) / 100);
+        if (t % 10 == 0) textScreen(title, "60 Hz.", line2, -1);
+        if (padButtons() & (CONT_A | CONT_START)) { keep = true; break; }
+        thd_sleep(10);
+    }
+    waitPadReleased();
+    if (!keep) setVideo(true);
+    logInfo("DC: video %u Hz (PAL console)\n", (unsigned) g_refreshHz);
 }
 
 /* ===[ pre-PVR text screen using the BIOS font ]=== */
@@ -273,7 +348,9 @@ static void dcSetWindowPosition(int32_t x, int32_t y) {
 static void dcCenterWindow(void) { dcSetWindowPosition(WIN_BASE_X, WIN_BASE_Y); }
 
 int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
-    vid_set_mode(DM_640x480, PM_RGB565);
+    /* KOS starts in 60 Hz; a 50 Hz-only PAL TV can't show that, so switch before drawing anything */
+    const bool pal50 = consoleIs50Hz();
+    setVideo(pal50);
     g_bootT0 = g_bootLast = timer_us_gettime64();
     textScreen("UNDERTALE for Dreamcast", "Starting...", nullptr, 0);
 
@@ -290,6 +367,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
 
     /* settings written by the builder */
     char title[64] = "UNDERTALE";
+    int videoHz = 0;    /* UTDC.CFG video=50|60 skips the boot choice (0: ask on 50 Hz consoles) */
     bool showOverlay = false;
     int exitFrame = -1;
     {
@@ -304,6 +382,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
                 while (line) {
                     if (!strncmp(line, "title=", 6)) snprintf(title, sizeof title, "%s", line + 6);
                     else if (!strncmp(line, "overlay=", 8)) showOverlay = atoi(line + 8) != 0;
+                    else if (!strncmp(line, "video=", 6)) videoHz = atoi(line + 6);
                     else if (!strncmp(line, "exitframe=", 10)) exitFrame = atoi(line + 10);
                     else if (!strncmp(line, "BS_", 3) && strchr(line, '=')) {
                         /* test harness: BS_*=value lines become environment variables */
@@ -325,6 +404,9 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
         }
     }
     g_loadTitle = title;
+    if (videoHz == 50 || videoHz == 60) setVideo(videoHz == 50);
+    else if (pal50) chooseRefreshRate(title);
+    logInfo("DC: console %s, cable %d, display %u Hz\n", pal50 ? "50 Hz (PAL)" : "60 Hz", (int) vid_check_cable(), (unsigned) g_refreshHz);
 
     /* ===[ data.win ]=== */
     DataWinParserOptions options = {0};
@@ -437,6 +519,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
     uint64_t frameCounter = 0;
     uint64_t lastLog = lastFrame;
     uint32_t lastFlipVbl = g_vblanks;
+    uint32_t paceAcc = 0;   /* frame pacing remainder (vblanks * room_speed), see the end of the loop */
     /* real-time catch-up state (see the null frame below); BS_NO_CATCHUP=1 disables it */
     const bool catchUp = getenv("BS_NO_CATCHUP") == nullptr;
     int64_t lagUs = 0;
@@ -561,7 +644,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
             uint64_t rc0 = timer_us_gettime64();
             bool changing = runner->pendingRoom != -1;
             Runner_handlePendingRoomChange(runner);
-            if (changing) { lagUs = 0; prevFrameStart = 0; }
+            if (changing) { lagUs = 0; prevFrameStart = 0; paceAcc = 0; }
             if (changing) logInfo("DC: room change took %u ms\n", (unsigned) ((timer_us_gettime64() - rc0) / 1000));
         }
         if (runner->currentRoom == nullptr) break;
@@ -597,12 +680,20 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
             lastLog = now;
         }
 
-        /* Frame pacing: hold each game frame for 60/room_speed vblanks (2 at 30 fps), so the
-           display shows a perfectly even cadence. If a frame overruns we simply continue. */
-        uint32_t vblPerFrame = roomSpeed >= 60 ? 1 : (60 + roomSpeed / 2) / roomSpeed;
-        if (!nullFrame && lagUs < frameUs)
-            while (g_vblanks - lastFlipVbl < vblPerFrame) thd_pass();   /* behind schedule: don't wait */
-        lastFlipVbl = g_vblanks;
+        /* Frame pacing: hold each game frame for refresh/room_speed vblanks on average: 2 at
+           60 Hz and 30 fps (a perfectly even cadence); at 50 Hz the remainder carries over, giving
+           1,2,2 vblanks = exactly 30 fps. A frame that finishes up to one vblank late keeps the
+           schedule (the next frame waits that much less: at 50 Hz a frame in a one-vblank slot
+           may take a little longer than 20 ms); later than that, the schedule restarts from now. */
+        uint32_t paceSpeed = roomSpeed > g_refreshHz ? g_refreshHz : roomSpeed;
+        paceAcc += g_refreshHz;
+        uint32_t vblPerFrame = paceAcc / paceSpeed;
+        paceAcc %= paceSpeed;
+        uint32_t targetVbl = lastFlipVbl + vblPerFrame;
+        if (!nullFrame && lagUs < frameUs) {                                /* behind schedule: don't wait */
+            while ((int32_t) (g_vblanks - targetVbl) < 0) thd_pass();
+            lastFlipVbl = (int32_t) (g_vblanks - targetVbl) <= 1 ? targetVbl : g_vblanks;
+        } else lastFlipVbl = g_vblanks;
     }
 
     DcFileSystem_flush(fileSystem);

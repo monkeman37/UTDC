@@ -20,11 +20,12 @@ You need your own copy of UNDERTALE (the PC version: the folder that contains
 1. Download `UTDC-Wizard.exe`.
 2. Run it and pick your UNDERTALE folder.
 3. Pick where to save `UNDERTALE.gdi`.
-4. Choose what you'll play on: an emulator or GDEMU (`.gdi`), or a burned CD-R (`.cdi`).
+4. Choose what you'll play on: an emulator or GDEMU (`.gdi`), or a burned CD-R
+   (`.cdi`, Audio/Data or Data/Data).
 5. Press *Build* (about a minute).
 
 Prefer the command line? Use `utdc-builder-cli.exe "C:\...\Undertale" out\UNDERTALE.gdi`
-(or `out\UNDERTALE.cdi` for a CD-R image).
+(or `out\UNDERTALE.cdi` for a CD-R image, plus `--data-data` for the Data/Data layout).
 
 If the wizard closes right away with a short security notice, Windows' **Smart App
 Control** or SmartScreen blocked it because the exe is new and unsigned. See
@@ -68,23 +69,54 @@ or copy the folder to a **GDEMU / MODE** SD card for a real Dreamcast.
 
 ### Burning a CD-R
 
-Choose the CD-R option in the wizard, or give the command-line builder an output
+Choose a CD-R option in the wizard, or give the command-line builder an output
 name ending in `.cdi`. It writes `UNDERTALE.cdi` (~460 MB), a self-booting image.
+There are two layouts; both boot the same game:
+
+- **Audio/Data** (default): a short silent audio session, then the game data.
+  The classic self-boot layout.
+- **Data/Data** (wizard: *Burned CD-R, Data/Data*; command line: `--data-data`):
+  the game data is the first session and a small boot session follows, the layout
+  BootDreams/cdi4dc call Data/Data. Some burners and drives handle it better.
+
+```sh
+utdc-builder-cli ~/Undertale out/UNDERTALE.cdi --data-data
+```
+
+Burn the `.cdi` exactly as the builder wrote it. **Don't convert an Audio/Data
+image to Data/Data (or back) with another tool**: the game data is laid out for
+the position it has on the disc (LBA 11702 in an Audio/Data image, LBA 0 in a
+Data/Data image), and a converted image can't boot. Build the layout you want
+instead.
 
 - **Windows:** burn it with DiscJuggler, or with ImgBurn after installing ImgBurn's
   Padus CDI plugin (*Write image file to disc*). Use a good-quality 700 MB CD-R
   at 4x–8x.
 - **macOS / Linux (optional):** tick *Also make files for burning on a Mac or
   Linux PC* (command line: `--burn-kit`). This adds a `burn-kit` folder with
-  `audio.raw`, `data.iso` and `burn-cdr.sh`. Copy it to the Mac/Linux PC, install
+  the files and a `burn-cdr.sh` script. Copy it to the Mac/Linux PC, install
   cdrecord (`brew install cdrtools` on macOS, `sudo apt install wodim` on
-  Debian/Ubuntu) and run `sh burn-cdr.sh`. It burns both sessions and checks that
-  the drive put the second session where `data.iso` expects it (LBA 11702) before
-  writing the game data. For a drive that reports another position, rebuild with
-  `--burn-kit --msinfo <LBA>`.
+  Debian/Ubuntu) and run `sh burn-cdr.sh`. For Audio/Data it contains `audio.raw`
+  and `data.iso` and checks that the drive put the second session where `data.iso`
+  expects it (LBA 11702) before writing the game data; for a drive that reports
+  another position, rebuild with `--burn-kit --msinfo <LBA>`. For Data/Data it
+  contains `data.iso` and `header.iso`, which work wherever the drive starts the
+  second session.
 
-The console must support CD-R discs (MIL-CD). Most Dreamcasts made before late
-2000 do; later ones don't. CD-RW discs generally don't work.
+The console must support CD-R discs (MIL-CD). Most Dreamcasts do; Sega removed
+MIL-CD from the last hardware revision, made from about late 2000, and no disc
+layout (Data/Data included) boots on those. CD-RW discs generally don't work.
+
+### PAL consoles (50 Hz)
+
+On a European (PAL) Dreamcast with a SCART/RGB, composite or S-video cable the
+game starts in 50 Hz, which every PAL TV shows. A screen at boot offers 60 Hz:
+press **A** (or wait 10 seconds) for 50 Hz, or **Y** for 60 Hz, then **A** within
+10 seconds to keep 60 Hz (if the TV can't show it, it switches back to 50 Hz by
+itself). The game runs at its normal speed in both: at 50 Hz each game frame
+is shown for 1, 2, 2 TV frames in turn, so it still runs at 30 game frames per
+second. With a VGA cable the picture is always 60 Hz. NTSC consoles (USA,
+Japan) and PAL-M consoles (Brazil) use 60 Hz.
 
 ### Windows blocks the builder
 
@@ -148,10 +180,13 @@ intro, naming screen, Ruins and the first battle, plus automated sweeps
 through all 336 rooms and all 113 battle groups (see
 [docs/TESTING.md](docs/TESTING.md)):
 
-- **30 fps** in normal play (each frame held for two 60 Hz vblanks); short dips remain on
+- **30 fps** in normal play (each frame held for two 60 Hz vblanks, or 1-2-2 at 50 Hz); short dips remain on
   some battle starts and while a killed monster turns to dust
 - room changes ~30 ms, ≥1 MB RAM free, music/sound at the PC version's 44.1 kHz, VMU saves
 - story events that close or restart the game, window shakes and clock-based events work
+
+PAL (50 Hz) consoles and both CD-R layouts (Audio/Data, Data/Data) are tested in
+Flycast with a European PAL console configuration.
 
 Known gaps (see [docs/STATUS.md](docs/STATUS.md)): drawing into GameMaker
 user surfaces (only the static on one fake-crash screen), and testing on real
@@ -179,7 +214,7 @@ builder/      PC-side ROM builder: data.win reader, texture/audio converters,
 common/       on-disc formats shared by builder and runner
 runner/       Butterscotch + Dreamcast platform (src/dreamcast, src/audio/dreamcast)
 scripts/      build-runner.sh
-tests/        scripted-input smoke tests (make_inputs.py, *.txt)
+tests/        scripted-input smoke tests (make_inputs.py, *.txt), headless Flycast harness (lrharness/)
 toolchain/    KallistiOS toolchain build script + KOS patch
 docs/         architecture, testing, status
 ```
