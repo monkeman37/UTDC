@@ -187,6 +187,37 @@ static bool sfxEvictOne(DcAudioSystem* a) {
     return true;
 }
 
+/* Sector-aligned disc reads. AUDIO.BIN entries are only 32-byte aligned, and KallistiOS serves a
+   read that doesn't start on a sector boundary one sector per drive command (an unaligned 16 KB
+   music read = 9 commands; streamed music alone was ~20 commands a second). Reading whole sectors
+   into an aligned scratch buffer makes it one multi-sector DMA command. Shared by the stream
+   thread and the game thread, hence the lock. */
+#define ALIGNED_READ_MAX (STREAM_READ_CHUNK + 2 * 2048)
+static mutex_t g_alignedReadLock = MUTEX_INITIALIZER;
+static uint8_t* g_alignedReadBuf;
+
+static ssize_t readAt(file_t f, uint32_t off, uint8_t* dst, uint32_t n) {
+    ssize_t total = 0;
+    mutex_lock(&g_alignedReadLock);
+    if (!g_alignedReadBuf) g_alignedReadBuf = (uint8_t*) memalign(32, ALIGNED_READ_MAX);
+    while (n > 0) {
+        uint32_t start = off & ~2047u, lead = off - start;
+        uint32_t take = n;
+        if (lead + take > ALIGNED_READ_MAX) take = ALIGNED_READ_MAX - lead;
+        uint32_t span = (lead + take + 2047u) & ~2047u;
+        ssize_t got = -1;
+        if (g_alignedReadBuf && fs_seek(f, (off_t) start, SEEK_SET) >= 0) got = fs_read(f, g_alignedReadBuf, span);
+        if (got <= (ssize_t) lead) break;                    /* error or end of file */
+        uint32_t have = (uint32_t) got - lead;
+        if (have > take) have = take;
+        memcpy(dst, g_alignedReadBuf + lead, have);
+        dst += have; off += have; n -= have; total += have;
+        if (have < take) break;                              /* end of file */
+    }
+    mutex_unlock(&g_alignedReadLock);
+    return total;
+}
+
 static sfxhnd_t sfxEnsure(DcAudioSystem* a, int32_t entry) {
     SfxCacheEntry* c = &a->sfx[entry];
     c->lastUse = ++a->useCounter;
@@ -196,8 +227,7 @@ static sfxhnd_t sfxEnsure(DcAudioSystem* a, int32_t entry) {
     uint8_t* buf = (uint8_t*) memalign(32, (e->size + 31) & ~31u);
     if (!buf) return SFXHND_INVALID;
     mutex_lock(&a->lock);
-    fs_seek(a->file, e->offset, SEEK_SET);
-    ssize_t got = fs_read(a->file, buf, e->size);
+    ssize_t got = readAt(a->file, e->offset, buf, e->size);
     mutex_unlock(&a->lock);
     if (got != (ssize_t) e->size) { free(buf); return SFXHND_INVALID; }
     c->hnd = snd_sfx_load_raw_buf((char*) buf, e->size, e->rate, 4, e->channels);
@@ -259,8 +289,7 @@ static void streamPrefetch(DcAudioSystem* a, DcInstance* in) {
         }
         uint32_t n = STREAM_READ_CHUNK;
         if (n > e->size - in->pos) n = e->size - in->pos;
-        fs_seek(in->file, e->offset + in->pos, SEEK_SET);
-        ssize_t got = fs_read(in->file, in->buf + in->bufWr, n);
+        ssize_t got = readAt(in->file, e->offset + in->pos, in->buf + in->bufWr, n);
         if (got <= 0) return;
         in->bufWr += (uint32_t) got;
         in->pos += (uint32_t) got;

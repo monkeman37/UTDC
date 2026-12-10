@@ -1,0 +1,15 @@
+--- a/kernel/arch/dreamcast/kernel/init.c
++++ b/kernel/arch/dreamcast/kernel/init.c
+@@ -428,6 +428,12 @@
+     /* Turn off any IRQs */
+     irq_disable();
+ 
++    /* UTDC: honour ARCH_EXIT_MENU here too. arch_real_exit() returns into the
++       code that started the program, which for a disc booted by the BIOS leaves a
++       black screen that ignores the lid; the BIOS menu syscall restarts cleanly. */
++    if(arch_exit_path == ARCH_EXIT_MENU)
++        syscall_system_bios_menu();
++
+     arch_real_exit(EXIT_FAILURE);
+ }
+ 

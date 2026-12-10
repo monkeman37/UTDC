@@ -2,6 +2,7 @@
 
 ## Working (verified in Flycast)
 
+- Disc reads use plain multi-sector DMA commands, not GD-ROM streams (KallistiOS patch): with streams, each switch between files aborted the open stream and waited for the drive without a time limit, and the game thread and the music thread switch constantly once the game starts (0.2.1 hung there on a real PAL console). A monitor thread returns to the menu when the lid opens at any time and shows the stuck stage after 20 s without progress
 - Real-hardware BIOS behaviour: text screens use a RAM copy of the BIOS font made at boot (the BIOS refuses the font while a GD-ROM command uses the G1 bus, which hung 0.1.x-0.2.0 on a black screen once loading started); crashes/exits return to the Dreamcast menu; opening the lid returns to the menu
 
 - PAL consoles (50 Hz): the runner reads the console's TV standard from the system flash; on PAL/PAL-N consoles with an RGB, composite or S-video cable it stays in 50 Hz PAL (0.1.x switched every console to 60 Hz NTSC, which 50 Hz-only TVs can't show) and offers 60 Hz at boot with a 10 s confirmation. Frame pacing holds frames for 1-2-2 vblanks at 50 Hz, so the game runs at 30 fps. Tested in Flycast as a European console: menu timeout, A (50 Hz), Y+A (60 Hz kept), Y without confirmation (back to 50 Hz), VGA cable (60 Hz, no menu), PAL-M (60 Hz, no menu), and the scripted boot-to-first-battle run at 50 Hz (30 fps, same room changes at the same game frames as NTSC)

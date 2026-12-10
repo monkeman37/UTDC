@@ -1,0 +1,46 @@
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -251,6 +251,25 @@
+    block index. Note that the sector in question may already be in the
+    cache, in which case it just returns the containing block. */
+ static void iso_abort_stream(void);
++/* UTDC: a burned CD-R in a real drive occasionally fails a read; retry a few times
++   (with a short pause for the drive) before reporting the error. */
++static int iso_read_sectors(void *buf, int sector, int cnt) {
++    int rv = ERR_SYS, attempt;
++
++    for(attempt = 0; attempt < 5; attempt++) {
++        rv = cdrom_read_sectors_ex(buf, sector, cnt, true);
++
++        if(rv == ERR_OK || rv == ERR_NO_DISC || rv == ERR_DISC_CHG)
++            return rv;
++
++        dbglog(DBG_WARNING, "fs_iso9660: reading %d sector(s) at %d failed (%d), retrying\n",
++               cnt, sector, rv);
++        thd_sleep(50 << attempt);
++    }
++
++    return rv;
++}
++
+ static int bread_cache(cache_block_t **cache, uint32_t sector) {
+     int i, j;
+ 
+@@ -276,7 +295,7 @@
+     // dbglog(DBG_DEBUG, "Stream stop for %s read\n", cache == icache ? "cached" : "inode");
+ 
+     /* Load the requested block */
+-    j = cdrom_read_sectors_ex(cache[i]->data, sector + 150, 1, true);
++    j = iso_read_sectors(cache[i]->data, sector + 150, 1);
+ 
+     if(j != ERR_OK) {
+         //dbglog(DBG_ERROR, "fs_iso9660: can't read_sectors for %d: %d\n",
+@@ -839,7 +858,7 @@
+             /* Round it off to an even sector count. */
+             thissect = toread / 2048;
+             toread = thissect * 2048;
+-            c = cdrom_read_sectors_ex(outbuf, sector + 150, thissect, true);
++            c = iso_read_sectors(outbuf, sector + 150, thissect);
+ 
+             if(c) {
+                 goto read_error;

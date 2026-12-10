@@ -1548,6 +1548,10 @@ Renderer* DcRenderer_create(const char* texturesPath) {
     return &dc->base;
 }
 
+/* Frames the PowerVR did / did not finish in time (pvr_wait_ready times out after 100 ms); read by
+   the monitor thread in main.c to report a graphics chip that stopped rendering. */
+volatile uint32_t g_dcPvrReady = 0, g_dcPvrTimeouts = 0;
+
 void DcRenderer_beginScene(Renderer* renderer) {
     DcRenderer* dc = (DcRenderer*) renderer;
     if (g_texProfEvery < 0) { const char* e = getenv("BS_TEX_PROFILE"); g_texProfEvery = e ? atoi(e) : 0; }
@@ -1558,7 +1562,7 @@ void DcRenderer_beginScene(Renderer* renderer) {
     if (g_fbReadable == 0) { g_recCur ^= 1; g_recLen[g_recCur] = 0; }
     dc->stats.pageLoadsFrame = 0;
     dc->stats.polysFrame = 0;
-    pvr_wait_ready();
+    if (pvr_wait_ready() < 0) g_dcPvrTimeouts++; else g_dcPvrReady++;
     pvr_scene_begin();
     pvr_list_begin(PVR_LIST_TR_POLY);
     dc->curPage = -2;

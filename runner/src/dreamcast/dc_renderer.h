@@ -30,5 +30,6 @@ void DcRenderer_setWindowOffset(Renderer* renderer, float dx, float dy);
 void DcRenderer_screenRect(Renderer* renderer, float x0, float y0, float x1, float y1, uint32_t argb);
 
 const DcRendererStats* DcRenderer_stats(Renderer* renderer);
+extern volatile uint32_t g_dcPvrReady, g_dcPvrTimeouts;
 
 #endif

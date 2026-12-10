@@ -79,6 +79,8 @@ int utdc_build(BuildContext* ctx, const BuildOptions* opts) {
         if (!f) goto out;
         fprintf(f, "title=%s\nbuilder=utdc %s\n", dw.displayName, UTDC_VERSION);
         if (opts->overlay) fprintf(f, "overlay=1\n");
+        /* full serial logging for test builds (it costs ~5 ms per line on a real console) */
+        if (opts->log || opts->overlay || opts->testInputs || opts->exitFrame > 0) fprintf(f, "log=1\n");
         if (opts->exitFrame > 0) fprintf(f, "exitframe=%d\n", opts->exitFrame);
         for (int i = 0; i < opts->extraCfgCount; i++) fprintf(f, "%s\n", opts->extraCfg[i]);
         fclose(f);

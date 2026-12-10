@@ -47,6 +47,12 @@ HLE BIOS and memory emulation hide:
   (`gd_hle_state.status` GDC_BUSY or GDC_CONTINUE), as the real BIOS does. This
   reproduces the 0.2.0 black-screen hang (text drawn with the ROM font while
   KallistiOS streams a file).
+- **Drive seek time** (`FC_SLOW_DISC=1`): in `core/reios/gdrom_hle.cpp`
+  (`GDROM_HLE_ReadDMA`), add 150 ms (30M SH-4 cycles) to every non-sequential DMA
+  read; the HLE otherwise only models the transfer rate.
+- **Command trace** (`FC_TRACE_GD=1`): print `GDCMD <code>` for every GD-ROM
+  command and `GDABORT` for every abort to stdout, in order with the serial log
+  (17 = DMA read, 28 = DMA stream).
 - **Misaligned accesses** (`FC_ALIGNCHECK=1`): run the interpreter and wrap the
   16/32/64-bit read/write handlers in `core/hw/sh4/sh4_mem.cpp` to print the PC of
   every misaligned access (a real SH-4 raises an address error).

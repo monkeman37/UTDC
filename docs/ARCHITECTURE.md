@@ -24,7 +24,15 @@ INPUT.JSN     (test builds only) scripted input
 KallistiOS normally mounts the low-density track only; `toolchain/patches/`
 makes `fs_iso9660` read the high-density area's TOC first when the drive reports a
 GD-ROM (CD-Rs use the normal TOC; the drive isn't asked for a high-density area a CD
-doesn't have). KallistiOS is pinned to one commit in `toolchain/build-toolchain.sh`.
+doesn't have). A second patch turns off GD-ROM DMA streams for file reads: a stream
+covers the rest of the file and stays open, every read of another file aborts it
+with an untimed wait for the drive, and the BIOS font is locked while it is open.
+The runner reads several files from two threads, so reads use plain multi-sector
+DMA commands instead, and failed reads are retried (CD-Rs). `kos-abort-to-menu`
+makes a crash return to the BIOS menu when the exit path asks for it (KallistiOS
+otherwise returns into the BIOS boot code: black screen, lid ignored).
+KallistiOS is pinned to one commit in
+`toolchain/build-toolchain.sh`.
 
 ## CD-R layouts (`.cdi`, DiscJuggler 3.5; same as cdi4dc / BootDreams)
 
@@ -47,7 +55,10 @@ other: it has to be built for it.
 
 ## Runner (runner/src/dreamcast)
 
-- **main.c** – boot, BIOS-font loading screen, controller→keyboard mapping,
+- **main.c** – boot, loading screen (BIOS font glyphs copied to RAM at boot: the
+  ROM can't be read while the GD-ROM uses the G1 bus), a monitor thread (lid open
+  returns to the menu at any time; a stall of 20 s writes the stuck stage on
+  screen), controller→keyboard mapping,
   50/60 Hz video mode (PAL consoles start at 50 Hz and offer 60 Hz at boot; VGA is
   60 Hz), vblank-locked frame pacing (`refresh / room_speed` vblanks per frame:
   2 at 60 Hz, 1-2-2 at 50 Hz, remainder carried over), stats.

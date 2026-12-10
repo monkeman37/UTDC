@@ -9,6 +9,12 @@ builder/build-linux/utdc-builder-cli /path/to/Undertale out/UNDERTALE.gdi \
 xvfb-run -a flycast out/UNDERTALE.gdi | grep -E "DC:|Runner: room"
 ```
 
+The runner logs information lines only when `UTDC.CFG` has `log=1`: the builder
+adds it for test builds (`--test-inputs`, `--exit-frame`, `--overlay`) or with
+`--log`. On a real console each log line waits ~5 ms on the serial port, so retail
+images log warnings and errors only. `--cfg crashtest=N` raises a CPU exception at
+game frame N (checks that a crash returns to the Dreamcast menu).
+
 `~/.config/flycast/emu.cfg` needs `Dreamcast.HLE_BIOS = yes` and
 `Debug.SerialConsoleEnabled = yes` so the runner's log reaches stdout.
 
@@ -59,6 +65,15 @@ hangs on a black screen at the second data.win chunk, as reported on a real PAL
 console; 0.2.1 loads and plays to the first battle (PAL 50 Hz, Data/Data) and
 returns to the menu when the tray is opened. No misaligned memory accesses from
 boot to the intro.
+
+0.2.2 (Data/Data, PAL, strict font lock, 150 ms seeks, release binaries): a
+retail image (quiet log: 24 lines in total) plays the intro; the scripted run
+reaches the first battle at 30 fps (dips at two room entries) with 4,484 DMA
+reads and no streams or aborts (0.2.1: 38 streams and 37 aborts in the first
+seconds of play, 0.2.2 before aligned audio reads: 10,441 reads). `crashtest`
+returns to the menu (the HLE BIOS reboots the disc); opening the tray during
+loading returns to the menu. Framebuffer emulation on (the real-console capture
+path): plays to the first battle. No misaligned accesses from boot to the battle.
 
 The 0.1.3 runner on the same PAL console switches to `640x480IL NTSC` (60 Hz)
 after the BIOS, the cause of no picture on 50 Hz-only PAL TVs.

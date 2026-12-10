@@ -43,6 +43,8 @@ typedef struct {
     char discRoot[32];
     bool dirty;
     uint64_t dirtySince;
+    uint64_t retryAt;        /* no save attempt before this time (after a failed one) */
+    char lastLogged[64];     /* status last written to the log */
     bool unsaved;
     char status[64];
     /* background VMU writer */
@@ -179,7 +181,10 @@ static void* vmuWriter(void* p) {
         free(data);
         fs->unsaved = !ok;
         fs->writeFailed = !ok;
-        logInfo("DC fs: %s (%u ms, background)\n", fs->status, (unsigned) (timer_ms_gettime64() - t0));
+        if (strcmp(fs->lastLogged, fs->status)) {   /* log changes only */
+            snprintf(fs->lastLogged, sizeof fs->lastLogged, "%s", fs->status);
+            logInfo("DC fs: %s (%u ms, background)\n", fs->status, (unsigned) (timer_ms_gettime64() - t0));
+        }
         fs->busy = false;
     }
     return nullptr;
@@ -320,10 +325,16 @@ static void loadFromVmu(DcFs* fs) {
 
 void DcFileSystem_tick(FileSystem* base) {
     DcFs* fs = (DcFs*) base;
-    if (fs->writeFailed && !fs->busy) { fs->writeFailed = false; fs->dirty = true; fs->dirtySince = timer_ms_gettime64() + 5000; }
+    uint64_t now = timer_ms_gettime64();
+    /* A failed save (no VMU, VMU full) is retried every 5 s. This used to store "now + 5 s" in
+       dirtySince, and the unsigned "now - dirtySince" then wrapped round, so it retried on every
+       frame: a maple scan and a log line ~20 times a second (each line blocks for ~5 ms on the
+       serial port of a real console). */
+    if (fs->writeFailed && !fs->busy) { fs->writeFailed = false; fs->dirty = true; fs->retryAt = now + 5000; }
     if (!fs->dirty) return;
-    if (timer_ms_gettime64() - fs->dirtySince < FLUSH_DELAY_MS) return;
-    if (!DcFileSystem_flush(base)) fs->dirtySince = timer_ms_gettime64() + 5000; /* retry later */
+    if (now < fs->retryAt) return;
+    if (now - fs->dirtySince < FLUSH_DELAY_MS) return;
+    if (!DcFileSystem_flush(base)) fs->retryAt = now + 5000; /* retry later */
 }
 
 bool DcFileSystem_hasUnsavedData(FileSystem* base) { return ((DcFs*) base)->unsaved; }

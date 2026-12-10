@@ -1,0 +1,36 @@
+--- a/kernel/arch/dreamcast/fs/fs_iso9660.c
++++ b/kernel/arch/dreamcast/fs/fs_iso9660.c
+@@ -603,6 +603,9 @@
+ 
+ static iso_fd_t *stream_fd = NULL;
+ 
++/* UTDC: see iso_read */
++static const bool iso_use_streams = false;
++
+ /* Break all of our open file descriptor. This is necessary when the disc
+    is changed so that we don't accidentally try to keep on doing stuff
+    with the old info. As files are closed and re-opened, the broken flag
+@@ -745,7 +748,13 @@
+         thissect = 2048 - (fd->ptr % 2048);
+         sector = fd->first_extent + (fd->ptr / 2048);
+ 
+-        if((thissect & 31) == 0 && toread >= 32 && (((uintptr_t)outbuf) & 31) == 0) {
++        /* UTDC: GD-ROM DMA streams are not used for file reads (iso_use_streams is
++           false). A stream spans the rest of the file and stays open between reads;
++           every read of another file aborts it and waits for the drive without a
++           timeout, and while it is open the BIOS refuses the font lock. UTDC reads
++           several files from two threads, so streams would be aborted all the time.
++           Plain multi-sector DMA reads (below) complete each request. */
++        if(iso_use_streams && (thissect & 31) == 0 && toread >= 32 && (((uintptr_t)outbuf) & 31) == 0) {
+ 
+             if(stream_fd == fd) {
+                 toread &= ~31;
+@@ -798,7 +807,7 @@
+             }
+             goto end_loop;
+         }
+-        else if(stream_fd == fd && toread < 32) {
++        else if(iso_use_streams && stream_fd == fd && toread < 32) {
+ 
+             toread = (toread > thissect) ? thissect : toread;
+ 

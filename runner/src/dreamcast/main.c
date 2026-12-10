@@ -77,13 +77,89 @@ static bool logAllowed(const logType type, const char* format) {
     return true;
 }
 
+/* Information/debug logging only when UTDC.CFG says log=1 (test builds). Every log line goes out
+   over the serial port, which waits for each character (~5 ms per line on a real console, with
+   or without a cable); emulators send it instantly. Warnings and errors are always logged. */
+static bool g_verboseLog = false;
+
 void platformLog(const logType type, const char* format, va_list va) {
+    if (!g_verboseLog && (type == LOG_TYPE_NORMAL || type == LOG_TYPE_DEBUG)) return;
     if (g_quietLogs && type == LOG_TYPE_DEBUG) return;
     if (!logAllowed(type, format)) return;
     char buf[512];
     vsnprintf(buf, sizeof buf, format, va);
     const char* prefix = type == LOG_TYPE_WARNING ? "W: " : type == LOG_TYPE_ERROR ? "E: " : type == LOG_TYPE_DEBUG ? "D: " : "";
     dbglog(DBG_INFO, "%s%s", prefix, buf);
+}
+
+/* ===[ progress monitor: lid, stalls ]===
+ * A higher-priority thread that runs no matter what the game thread is doing:
+ *  - opening the lid returns to the Dreamcast menu (the game thread finishes pending VMU writes
+ *    first if it answers within 3 s);
+ *  - if nothing progresses for 20 s it writes the stuck stage on screen and to the log, so a hang
+ *    on a real console can be reported instead of leaving a plain black screen. */
+static volatile const char* g_stage = "start";
+static volatile uint32_t g_beat = 0;
+static volatile bool g_lidOpened = false;     /* set by the monitor, handled by the game loop */
+static char g_stageBuf[64];
+static inline void stage(const char* s) { g_stage = s; g_beat++; }
+
+static void drawText(uint16_t* fb, int x, int y, const char* str, uint16_t color);
+static void drawNotice(const char* l1, const char* l2) {
+    uint32_t off = PVR_GET(PVR_FB_ADDR) & 0x007FFFFFu;
+    if (off + 640 * 480 * 2 > 8 * 1024 * 1024) return;
+    uint16_t* fb = (uint16_t*) (PVR_RAM_BASE + off);
+    for (int y = 384; y < 472; y++) for (int x = 0; x < 640; x++) fb[y * 640 + x] = 0;
+    drawText(fb, 16, 388, l1, 0xFFE0);
+    drawText(fb, 16, 414, l2, 0xFFFF);
+    drawText(fb, 16, 440, "Open the lid to return to the menu.", 0xFFFF);
+}
+
+static void* monitorThread(MAYBE_UNUSED void* p) {
+    uint32_t lastBeat = g_beat;
+    uint64_t lastChange = timer_ms_gettime64(), lidAt = 0, pvrCheckAt = lastChange;
+    bool noticeShown = false, pvrNotice = false;
+    uint32_t pvrOk = 0, pvrTo = 0;
+    for (;;) {
+        thd_sleep(100);
+        uint64_t now = timer_ms_gettime64();
+        int cdStatus = 0, discType = 0;
+        if (!g_lidOpened && cdrom_get_status(&cdStatus, &discType) == 0 && cdStatus == CD_STATUS_OPEN) {
+            dbglog(DBG_INFO, "DC: lid opened at stage '%s'\n", (const char*) g_stage);
+            g_lidOpened = true;
+            lidAt = now;
+        }
+        if (g_lidOpened && now - lidAt > 3000) {
+            dbglog(DBG_INFO, "DC: game thread did not answer, returning to the menu\n");
+            arch_menu();
+        }
+        /* PowerVR: frames keep timing out and none finishes (checked every 5 s) */
+        if (now - pvrCheckAt >= 5000) {
+            uint32_t ok = g_dcPvrReady, to = g_dcPvrTimeouts;
+            if (ok == pvrOk && to - pvrTo >= 10 && !pvrNotice) {
+                pvrNotice = true;
+                dbglog(DBG_ERROR, "DC: the PowerVR finished no frame in 5 s (%u timeouts)\n", (unsigned) (to - pvrTo));
+                drawNotice("The graphics chip stopped finishing frames.", "Stage: PowerVR rendering");
+            }
+            if (ok != pvrOk) pvrNotice = false;
+            pvrOk = ok; pvrTo = to; pvrCheckAt = now;
+        }
+        uint32_t b = g_beat;
+        if (b != lastBeat) { lastBeat = b; lastChange = now; noticeShown = false; continue; }
+        if (!noticeShown && now - lastChange > 20000) {
+            noticeShown = true;
+            dbglog(DBG_ERROR, "DC: no progress for 20 s at stage '%s'\n", (const char*) g_stage);
+            char line[96];
+            snprintf(line, sizeof line, "Stuck at: %.40s", (const char*) g_stage);
+            drawNotice("UTDC has not progressed for 20 seconds.", line);
+        }
+    }
+    return nullptr;
+}
+
+static void startMonitor(void) {
+    kthread_t* t = thd_create(1, monitorThread, nullptr);
+    if (t) thd_set_prio(t, PRIO_DEFAULT - 2);   /* lower number = higher priority */
 }
 
 /* ===[ video mode: 50 / 60 Hz ]=== */
@@ -131,7 +207,7 @@ static void chooseRefreshRate(const char* title) {
     for (int t = 0; t < 1000; t++) {                        /* 10 s, then 50 Hz */
         char line2[64];
         snprintf(line2, sizeof line2, "A: 50 Hz      Y: 60 Hz       (50 Hz in %d s)", (1000 - t + 99) / 100);
-        if (t % 10 == 0) textScreen(title, "Display: 50 Hz works on every TV.", line2, -1);
+        if (t % 10 == 0) { textScreen(title, "Display: 50 Hz works on every TV.", line2, -1); stage("50/60 Hz choice"); }
         uint32_t b = padButtons();
         if (b & (CONT_A | CONT_START)) break;
         if (b & (CONT_Y | CONT_X)) { want60 = true; break; }
@@ -145,7 +221,7 @@ static void chooseRefreshRate(const char* title) {
     for (int t = 0; t < 1000; t++) {                        /* no answer in 10 s: back to 50 Hz */
         char line2[64];
         snprintf(line2, sizeof line2, "Press A to keep 60 Hz (back to 50 Hz in %d s)", (1000 - t + 99) / 100);
-        if (t % 10 == 0) textScreen(title, "60 Hz.", line2, -1);
+        if (t % 10 == 0) { textScreen(title, "60 Hz.", line2, -1); stage("60 Hz confirmation"); }
         if (padButtons() & (CONT_A | CONT_START)) { keep = true; break; }
         thd_sleep(10);
     }
@@ -224,6 +300,8 @@ static void bootMark(const char* what) {
     uint64_t now = timer_us_gettime64();
     logInfo("DC: boot %-24s %5u ms (total %u ms)\n", what, (unsigned) ((now - g_bootLast) / 1000), (unsigned) ((now - g_bootT0) / 1000));
     g_bootLast = now;
+    snprintf(g_stageBuf, sizeof g_stageBuf, "after boot step: %s", what);
+    stage(g_stageBuf);
 }
 static void loadProgress(const char* chunkName, int chunkIndex, int totalChunks, MAYBE_UNUSED DataWin* dw, MAYBE_UNUSED void* user) {
     char line[64];
@@ -401,6 +479,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
     /* KOS starts in 60 Hz; a 50 Hz-only PAL TV can't show that, so switch before drawing anything */
     const bool pal50 = consoleIs50Hz();
     setVideo(pal50);
+    startMonitor();
     g_bootT0 = g_bootLast = timer_us_gettime64();
     textScreen("UNDERTALE for Dreamcast", "Starting...", nullptr, 0);
 
@@ -420,6 +499,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
     int videoHz = 0;    /* UTDC.CFG video=50|60 skips the boot choice (0: ask on 50 Hz consoles) */
     bool showOverlay = false;
     int exitFrame = -1;
+    int crashFrame = -1;   /* test harness: crashtest=N raises a CPU exception at game frame N */
     {
         file_t f = fs_open(DISC_ROOT "/UTDC.CFG", O_RDONLY);
         if (f != FILEHND_INVALID) {
@@ -433,7 +513,9 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
                     if (!strncmp(line, "title=", 6)) snprintf(title, sizeof title, "%s", line + 6);
                     else if (!strncmp(line, "overlay=", 8)) showOverlay = atoi(line + 8) != 0;
                     else if (!strncmp(line, "video=", 6)) videoHz = atoi(line + 6);
+                    else if (!strncmp(line, "log=", 4)) g_verboseLog = atoi(line + 4) != 0;
                     else if (!strncmp(line, "exitframe=", 10)) exitFrame = atoi(line + 10);
+                    else if (!strncmp(line, "crashtest=", 10)) crashFrame = atoi(line + 10);
                     else if (!strncmp(line, "BS_", 3) && strchr(line, '=')) {
                         /* test harness: BS_*=value lines become environment variables */
                         char key[48]; const char* eq = strchr(line, '=');
@@ -590,27 +672,31 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
         }
         prevFrameStart = frameStart;
 
+        stage("frame: input");
         if (!pollInput(runner)) break;
-        /* Lid opened: back to the Dreamcast menu, as commercial games do (pending VMU writes first) */
-        if ((frameCounter & 15) == 0) {
-            int cdStatus = 0, discType = 0;
-            if (cdrom_get_status(&cdStatus, &discType) == 0 && cdStatus == CD_STATUS_OPEN) {
-                logInfo("DC: lid opened, returning to the menu\n");
-                DcFileSystem_flush(fileSystem);
-                DcFileSystem_waitIdle(fileSystem);
-                arch_menu();
-            }
+        /* Lid opened (seen by the monitor thread): finish VMU writes, back to the Dreamcast menu */
+        if (g_lidOpened) {
+            logInfo("DC: lid opened, returning to the menu\n");
+            DcFileSystem_flush(fileSystem);
+            DcFileSystem_waitIdle(fileSystem);
+            arch_menu();
         }
         if (playback) InputRecording_processFrame(playback, runner->keyboard, runner->frameCount);
+        if (crashFrame >= 0 && runner->frameCount >= crashFrame) {
+            /* tests the crash path: KOS's exception handler -> arch_abort -> Dreamcast menu */
+            logInfo("DC: crash test at frame %d\n", runner->frameCount);
+            __builtin_trap();
+        }
         if (exitFrame >= 0 && runner->frameCount >= exitFrame) {
             /* automated tests: finish any VMU write, then idle so the harness can stop the emulator safely */
             DcFileSystem_flush(fileSystem);
             DcFileSystem_waitIdle(fileSystem);
             logInfo("DC: test finished at frame %d\n", runner->frameCount);
-            for (;;) thd_sleep(1000);
+            for (;;) { stage("test finished (idle)"); thd_sleep(1000); }
         }
 
         uint64_t t0 = timer_us_gettime64();
+        stage("frame: game step");
         Runner_step(runner);
         uint64_t t1 = timer_us_gettime64();
 
@@ -628,6 +714,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
             if (nullFrame) { DcRenderer_beginNullScene(renderer); nullFrames++; }
             else DcRenderer_beginScene(renderer);
             lastWasNull = nullFrame;
+            stage("frame: draw");
             Runner_drawPre(runner, 640, 480);
             Runner_beginFrame(runner, gameW, gameH, 640, 480, 640, 480);
             Runner_drawViews(runner, gameW, gameH, false);
@@ -637,6 +724,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
             renderer->vtable->endFrameEnd(renderer);
             Runner_drawGUI(runner, 640, 480, gameW, gameH);
             if (showOverlay) drawOverlay(renderer, &stats);
+            stage("frame: PVR scene finish");
             DcRenderer_endScene(renderer);
         }
         uint64_t t2 = timer_us_gettime64();
@@ -645,7 +733,9 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
 
         uint32_t roomSpeed = runner->currentRoom ? runner->currentRoom->speed : 30;
         if (roomSpeed == 0) roomSpeed = 30;
+        stage("frame: audio update");
         audioSystem->vtable->update(audioSystem, 1.0f / (float) roomSpeed);
+        stage("frame: VMU");
         DcFileSystem_tick(fileSystem);
 
         Sweep_tick(runner);
@@ -703,6 +793,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
         {
             uint64_t rc0 = timer_us_gettime64();
             bool changing = runner->pendingRoom != -1;
+            if (changing) stage("room change (disc read)");
             Runner_handlePendingRoomChange(runner);
             if (changing) { lagUs = 0; prevFrameStart = 0; paceAcc = 0; }
             if (changing) logInfo("DC: room change took %u ms\n", (unsigned) ((timer_us_gettime64() - rc0) / 1000));
@@ -750,6 +841,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
         uint32_t vblPerFrame = paceAcc / paceSpeed;
         paceAcc %= paceSpeed;
         uint32_t targetVbl = lastFlipVbl + vblPerFrame;
+        stage("frame: wait for vblank");
         if (!nullFrame && lagUs < frameUs) {                                /* behind schedule: don't wait */
             while ((int32_t) (g_vblanks - targetVbl) < 0) thd_pass();
             lastFlipVbl = (int32_t) (g_vblanks - targetVbl) <= 1 ? targetVbl : g_vblanks;

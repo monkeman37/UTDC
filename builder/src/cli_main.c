@@ -17,7 +17,7 @@ static void on_progress(void* u, double f, const char* s) {
 int main(int argc, char** argv) {
     win_crash_install();
     if (argc < 3) {
-        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--data-data] [--burn-kit] [--msinfo LBA] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
+        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--data-data] [--burn-kit] [--msinfo LBA] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--log] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
         return 2;
     }
     BuildOptions o = {0};
@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
     int dataData = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--overlay")) { o.overlay = 1; continue; }
+        if (!strcmp(argv[i], "--log")) { o.log = 1; continue; }
         if (!strcmp(argv[i], "--burn-kit")) { o.burnKit = 1; continue; }
         if (!strcmp(argv[i], "--data-data")) { dataData = 1; continue; }
         if (!strcmp(argv[i], "--audio-data")) { dataData = 0; continue; }
