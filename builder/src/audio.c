@@ -349,21 +349,33 @@ int build_audio(BuildContext* ctx, const DataWinFile* dw, const BuildOptions* op
         h.soundCount = dw->soundCount; h.entryCount = (uint32_t)count; h.nameBytes = (uint32_t)nameBytes;
         uint32_t off = (uint32_t)(sizeof h + dw->soundCount * 4 + count * sizeof(UtdcAudEntry) + nameBytes);
         off = (off + 31) & ~31u;
-        for (int k = 0; k < count; k++) { entries[k].e.offset = off; off = (off + entries[k].e.size + 31) & ~31u; }
+        /* Payloads: music first, sound effects last. AUDIO.BIN comes first on the disc and
+           DATA.WIN / TEXTURES.BIN follow it, so the sound effects end up next to the other data
+           the game loads while playing: a first play is a short seek instead of one across
+           360 MB of music. Entry indices (and the file format) are unchanged. */
+        for (int pass = 0; pass < 2; pass++)
+            for (int k = 0; k < count; k++) {
+                if ((entries[k].e.kind == UTDC_AUDKIND_SFX) != (pass == 1)) continue;
+                entries[k].e.offset = off; off = (off + entries[k].e.size + 31) & ~31u;
+            }
         fwrite(&h, sizeof h, 1, f);
         fwrite(map, 4, dw->soundCount, f);
         for (int k = 0; k < count; k++) fwrite(&entries[k].e, sizeof(UtdcAudEntry), 1, f);
         fwrite(names, 1, nameBytes, f);
         static const uint8_t zeros[32] = {0};
+        int bad = 0;
         long pos = ftell(f);
         fwrite(zeros, 1, (size_t)(((pos + 31) & ~31) - pos), f);
-        for (int k = 0; k < count; k++) {
-            fwrite(entries[k].data, 1, entries[k].e.size, f);
-            pos = ftell(f);
-            fwrite(zeros, 1, (size_t)(((pos + 31) & ~31) - pos), f);
-        }
+        for (int pass = 0; pass < 2; pass++)
+            for (int k = 0; k < count; k++) {
+                if ((entries[k].e.kind == UTDC_AUDKIND_SFX) != (pass == 1)) continue;
+                if ((uint64_t)ftell(f) != entries[k].e.offset) { build_log(ctx, "error: AUDIO.BIN layout mismatch"); bad = 1; }
+                fwrite(entries[k].data, 1, entries[k].e.size, f);
+                pos = ftell(f);
+                fwrite(zeros, 1, (size_t)(((pos + 31) & ~31) - pos), f);
+            }
         uint64_t total = (uint64_t)ftell(f);
-        int bad = ferror(f);
+        bad |= ferror(f);
         fclose(f);
         free(names);
         if (bad) { build_log(ctx, "error: write failed for %s", outPath); goto fail; }

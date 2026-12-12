@@ -16,7 +16,7 @@ IP.BIN        boot sector (makeip), 16 sectors
 1ST_READ.BIN  runner (unscrambled; GD-ROM boot)
 DATA.WIN      data.win minus TXTR/AUDO payloads
 TEXTURES.BIN  repacked texture pages (common/utdc_formats.h)
-AUDIO.BIN     ADPCM sound effects + music streams
+AUDIO.BIN     ADPCM music streams, then all sound effects together at the end (next to DATA.WIN)
 UTDC.CFG      title / debug options
 INPUT.JSN     (test builds only) scripted input
 ```
@@ -67,12 +67,23 @@ other: it has to be built for it.
   composite in GameMaker draw order; vertices go straight to the TA with
   `pvr_prim`. Texture pages are loaded on first use (one sector-aligned read,
   LZ4 block decode into RAM, 32-bit stores into VRAM) and evicted LRU, never
-  evicting pages used by the current or previous frame.
+  evicting pages used by the current or previous frame. At each room change,
+  main.c passes the sprites (first 16 frames) and backgrounds used by the room's
+  instances, objects and tiles to `DcRenderer_prefetch`, which loads their pages
+  in disc order, reading pages less than 48 KB apart in one read (up to
+  256 KB), within 3/4 of the texture pool; a "Loading..." note is drawn on the
+  displayed framebuffer if it takes over 120 ms.
 - **dc_file_system.c** – GameMaker files live in RAM; any change is packed
   (deflate) into one VMU file and written by a background thread.
 - **audio/dreamcast/dc_audio_system.c** – sound effects via the KOS sfx
-  manager (AICA ADPCM, per-channel volume/pitch updates); music via
-  `snd_stream` fed from disc by a polling thread.
+  manager (AICA ADPCM, per-channel volume/pitch updates; about 300 KB of
+  dialogue/menu/battle sounds are loaded at boot and never evicted). Music:
+  an I/O thread reads each stream ahead into a 128 KB ring (~3 s at 44.1 kHz
+  stereo ADPCM) in 32 KB reads; a feeder thread runs `snd_stream_poll` from the
+  ring and never touches the disc, so a slow read can't make the AICA buffer
+  loop. If the ring runs dry the callback outputs silence. Seeks and stops
+  don't wait for the disc (a stopped stream with a read in flight is freed by
+  the I/O thread).
 - **bytecode_cache.c** – after `VM_create` patches the bytecode, every script
   is deflated separately and the blob is freed; `VM_executeCode` acquires a
   decompressed, pinned copy (LRU, 1 MB).

@@ -162,6 +162,45 @@ static void startMonitor(void) {
     if (t) thd_set_prio(t, PRIO_DEFAULT - 2);   /* lower number = higher priority */
 }
 
+/* ===[ room prefetch ]===
+ * At a room change, load the textures the new room uses before its first frame (see
+ * DcRenderer_prefetch): the hitch happens during the transition instead of in play. */
+static void showLoadingNote(void) {
+    uint32_t off = PVR_GET(PVR_FB_ADDR) & 0x007FFFFFu;
+    if (off + 640 * 480 * 2 > 8 * 1024 * 1024) return;
+    uint16_t* fb = (uint16_t*) (PVR_RAM_BASE + off);
+    for (int y = 440; y < 468; y++) for (int x = 500; x < 628; x++) fb[y * 640 + x] = 0;
+    drawText(fb, 508, 442, "Loading...", 0xFFFF);
+}
+
+static void prefetchRoom(Runner* runner, Renderer* renderer) {
+    DataWin* dw = runner->dataWin;
+    Room* room = runner->currentRoom;
+    int32_t* sprites = nullptr;
+    int32_t* bgs = nullptr;
+    for (int i = 0; i < (int) arrlen(runner->instances); i++) {
+        Instance* in = runner->instances[i];
+        if (in && in->active && !in->destroyed && in->spriteIndex >= 0) arrput(sprites, in->spriteIndex);
+    }
+    if (room && room->payloadLoaded) {
+        for (uint32_t i = 0; i < room->gameObjectCount; i++) {
+            int32_t o = room->gameObjects[i].objectDefinition;
+            if (o >= 0 && (uint32_t) o < dw->objt.count && dw->objt.objects[o].spriteId >= 0) arrput(sprites, dw->objt.objects[o].spriteId);
+        }
+        if (room->backgrounds)
+            for (int i = 0; i < 8; i++)
+                if (room->backgrounds[i].enabled && room->backgrounds[i].backgroundDefinition >= 0) arrput(bgs, room->backgrounds[i].backgroundDefinition);
+        for (uint32_t i = 0; i < room->tileCount; i++) {
+            const RoomTile* t = &room->tiles[i];
+            if (t->backgroundDefinition < 0) continue;
+            if (t->useSpriteDefinition) arrput(sprites, t->backgroundDefinition); else arrput(bgs, t->backgroundDefinition);
+        }
+    }
+    DcRenderer_prefetch(renderer, sprites, (int) arrlen(sprites), bgs, (int) arrlen(bgs), showLoadingNote);
+    arrfree(sprites);
+    arrfree(bgs);
+}
+
 /* ===[ video mode: 50 / 60 Hz ]=== */
 static uint32_t g_refreshHz = 60;
 
@@ -608,6 +647,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
     uint32_t bootSeed = ((uint32_t) time(NULL) * 2654435761u) ^ (uint32_t) timer_us_gettime64();
     bootMark("bytecode packed");
     Runner* runner = Runner_create(dataWin, vm, renderer, fileSystem, audioSystem, bootSeed);
+    DcAudioSystem_preloadCommonSounds(audioSystem);
     bootMark("runner create");
     DcRenderer_probeFramebuffer(renderer);
     {
@@ -795,6 +835,7 @@ int main(MAYBE_UNUSED int argc, MAYBE_UNUSED char** argv) {
             bool changing = runner->pendingRoom != -1;
             if (changing) stage("room change (disc read)");
             Runner_handlePendingRoomChange(runner);
+            if (changing && runner->currentRoom) { stage("room change (texture prefetch)"); prefetchRoom(runner, renderer); }
             if (changing) { lagUs = 0; prevFrameStart = 0; paceAcc = 0; }
             if (changing) logInfo("DC: room change took %u ms\n", (unsigned) ((timer_us_gettime64() - rc0) / 1000));
         }

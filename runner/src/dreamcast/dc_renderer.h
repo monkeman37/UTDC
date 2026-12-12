@@ -27,6 +27,11 @@ void DcRenderer_probeFramebuffer(Renderer* renderer);
 void DcRenderer_setWindowOffset(Renderer* renderer, float dx, float dy);
 
 /* Draws a solid rectangle in screen space (debug overlay / loading screen helpers). */
+/* Loads the texture pages of these sprites (all frames) and backgrounds that aren't in VRAM yet,
+   in disc order with nearby pages read together. slowHook (may be null) is called once if it takes
+   a while. Returns pages loaded. */
+int DcRenderer_prefetch(Renderer* renderer, const int32_t* sprites, int spriteCount, const int32_t* backgrounds, int bgCount,
+                        void (*slowHook)(void));
 void DcRenderer_screenRect(Renderer* renderer, float x0, float y0, float x1, float y1, uint32_t argb);
 
 const DcRendererStats* DcRenderer_stats(Renderer* renderer);

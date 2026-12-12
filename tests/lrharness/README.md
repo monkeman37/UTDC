@@ -50,11 +50,20 @@ HLE BIOS and memory emulation hide:
 - **Drive seek time** (`FC_SLOW_DISC=1`): in `core/reios/gdrom_hle.cpp`
   (`GDROM_HLE_ReadDMA`), add 150 ms (30M SH-4 cycles) to every non-sequential DMA
   read; the HLE otherwise only models the transfer rate.
+  `FC_SLOW_DISC=2` is closer to a CD-R in a real drive: every DMA read costs
+  1.2 ms per sector, a skip of up to 64 sectors forward is read through, and any
+  other seek costs 80 ms plus up to 120 ms with distance (capped at 1 s per
+  command, the scheduler's limit). Use it to compare disc layouts and
+  prefetching between builds.
 - **Command trace** (`FC_TRACE_GD=1`): print `GDCMD <code>` for every GD-ROM
   command and `GDABORT` for every abort to stdout, in order with the serial log
   (17 = DMA read, 28 = DMA stream).
 - **Misaligned accesses** (`FC_ALIGNCHECK=1`): run the interpreter and wrap the
   16/32/64-bit read/write handlers in `core/hw/sh4/sh4_mem.cpp` to print the PC of
   every misaligned access (a real SH-4 raises an address error).
+
+Set `FC_PCM=out.pcm` to record the core's audio (44.1 kHz stereo s16). 
+`pcm_repeats.py` finds stretches where audio repeats exactly (a starved music
+buffer looping) and `pcm_gaps.py` lists short dropouts inside loud passages.
 
 stderr reports the video timing the core announces (59.94 Hz NTSC / 50 Hz PAL).

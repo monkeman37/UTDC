@@ -455,6 +455,108 @@ static bool ensurePage(DcRenderer* dc, uint32_t pageId) {
     return true;
 }
 
+/* ---------------------------------------------------------------------
+ * Room prefetch
+ *
+ * On a real GD-ROM every texture page loaded the first time a sprite is drawn costs a seek
+ * (100-200 ms), so walking into a room or an enemy appearing froze the game for up to a second.
+ * At a room change (while the screen is fading) the runner passes the sprites and backgrounds the
+ * new room uses; their pages are loaded here in disc order, and pages that lie close together on
+ * the disc are fetched with one read.
+ * ------------------------------------------------------------------- */
+static DcRenderer* g_sortDc;
+static int cmpPageOffset(const void* x, const void* y) {
+    uint32_t ox = g_sortDc->pages[*(const uint32_t*) x].offset, oy = g_sortDc->pages[*(const uint32_t*) y].offset;
+    return ox < oy ? -1 : ox > oy;
+}
+
+#define PREFETCH_GAP (48 * 1024)       /* read through gaps up to this size instead of seeking */
+#define PREFETCH_SPAN (256 * 1024)     /* largest single read */
+
+static void markPage(DcRenderer* dc, uint8_t* mark, int32_t tpag) {
+    if (tpag < 0 || (uint32_t) tpag >= dc->texHdr.itemCount) return;
+    uint32_t pg = dc->items[tpag].page;
+    if (pg == UTDC_TEX_NO_PAGE || pg >= dc->texHdr.pageCount) return;
+    mark[pg] = 1;
+}
+
+int DcRenderer_prefetch(Renderer* renderer, const int32_t* sprites, int spriteCount, const int32_t* backgrounds, int bgCount,
+                        void (*slowHook)(void)) {
+    DcRenderer* dc = (DcRenderer*) renderer;
+    DataWin* dw = renderer->dataWin;
+    if (!dc->pages || !dw) return 0;
+    poolInit();
+    if (!g_poolBase) return 0;
+    uint64_t t0 = timer_us_gettime64();
+    uint8_t* mark = (uint8_t*) calloc(dc->texHdr.pageCount, 1);
+    if (!mark) return 0;
+    for (int i = 0; i < spriteCount; i++) {
+        int32_t sp = sprites[i];
+        if (sp < 0 || (uint32_t) sp >= dw->sprt.count) continue;
+        Sprite* spr = &dw->sprt.sprites[sp];
+        /* long animations (cutscene sprites) are only partly prefetched: the rest loads as drawn */
+        for (uint32_t f = 0; f < spr->textureCount && f < 16 && spr->tpagIndices; f++) markPage(dc, mark, spr->tpagIndices[f]);
+    }
+    for (int i = 0; i < bgCount; i++) {
+        int32_t bg = backgrounds[i];
+        if (bg < 0 || (uint32_t) bg >= dw->bgnd.count) continue;
+        markPage(dc, mark, dw->bgnd.backgrounds[bg].tpagIndex);
+    }
+    /* pages to load, within 3/4 of the pool so the room's later loads still have room */
+    uint32_t* todo = (uint32_t*) malloc(dc->texHdr.pageCount * sizeof(uint32_t));
+    int n = 0;
+    uint32_t budget = g_poolSize / 4 * 3, bytes = 0;
+    for (uint32_t p = 0; todo && p < dc->texHdr.pageCount; p++) {
+        if (!mark[p]) continue;
+        dc->slots[p].lastUsed = dc->frame;            /* keep what the room needs over older pages */
+        if (dc->slots[p].vram) continue;
+        uint32_t b = UTDC_TEX_PAGE_BYTES(dc->pages[p].width, dc->pages[p].height, dc->pages[p].format);
+        if (bytes + b > budget) continue;
+        bytes += b;
+        todo[n++] = p;
+    }
+    free(mark);
+    if (!todo) return 0;
+    g_sortDc = dc;
+    qsort(todo, (size_t) n, sizeof todo[0], cmpPageOffset);
+    int loaded = 0, reads = 0;
+    bool hooked = false;
+    for (int i = 0; i < n;) {
+        /* group pages that are close on the disc (and not in the RAM cache) into one read */
+        int j = i + 1;
+        uint32_t start = dc->pages[todo[i]].offset & ~2047u;
+        uint32_t end = dc->pages[todo[i]].offset + dc->pages[todo[i]].compSize;
+        if (!dc->slots[todo[i]].packed)
+            while (j < n && !dc->slots[todo[j]].packed) {
+                UtdcTexPage* q = &dc->pages[todo[j]];
+                if (q->offset > end + PREFETCH_GAP || q->offset + q->compSize - start > PREFETCH_SPAN) break;
+                if (q->offset + q->compSize > end) end = q->offset + q->compSize;
+                j++;
+            }
+        uint8_t* buf = nullptr;
+        if (!dc->slots[todo[i]].packed) {
+            uint32_t len = (end - start + 2047) & ~2047u;
+            buf = (uint8_t*) memalign(32, len);
+            if (buf && (fs_seek(dc->texFile, start, SEEK_SET) < 0 || fs_read(dc->texFile, buf, len) < (ssize_t) (end - start))) { free(buf); buf = nullptr; }
+            reads++;
+        }
+        for (int k = i; k < j; k++) {
+            DcPageSlot* sl = &dc->slots[todo[k]];
+            bool lent = false;
+            if (buf && !sl->packed) { sl->packed = buf + (dc->pages[todo[k]].offset - start); lent = true; }
+            if (ensurePage(dc, todo[k])) loaded++;     /* without buf: ensurePage reads the page itself */
+            if (lent) sl->packed = nullptr;
+        }
+        free(buf);
+        i = j;
+        if (!hooked && slowHook && i < n && timer_us_gettime64() - t0 > 120000) { hooked = true; slowHook(); }
+    }
+    free(todo);
+    uint32_t ms = (uint32_t) ((timer_us_gettime64() - t0) / 1000);
+    if (n) logInfo("DC: room prefetch: %d of %d pages (%u KB VRAM) in %d reads, %u ms\n", loaded, n, (unsigned) (bytes / 1024), reads, ms);
+    return loaded;
+}
+
 /* ===================================================================== */
 /* Polygon headers and vertex output                                      */
 /* ===================================================================== */

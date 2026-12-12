@@ -16,6 +16,7 @@
 #include <kos/thread.h>
 #include <ctype.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -32,8 +33,14 @@
    (exact pause/resume, pitch changes, loops). AICA side: 64 KB per channel = 0.74 s at 44.1 kHz. */
 #define STREAM_BUF_PER_CHANNEL SND_STREAM_BUFFER_MAX
 /* ADPCM read-ahead in main RAM, refilled from disc in the stream thread (~1.1 s of stereo) */
-#define STREAM_PREFETCH (48 * 1024)
-#define STREAM_READ_CHUNK (16 * 1024)
+/* Music read-ahead: a ring in main RAM per stream (~3 s of stereo music at 128 KB). It is
+   refilled once half of it has played, in back-to-back 32 KB reads, so the drive seeks to the
+   music about once every 1.5 s instead of every 0.4 s, and the music keeps playing from RAM
+   while the game reads textures or rooms. Falls back to 64 KB when RAM is short. */
+#define STREAM_RING (128 * 1024)
+#define STREAM_RING_SMALL (64 * 1024)
+#define STREAM_READ_CHUNK (32 * 1024)
+#define STREAM_START_MIN (24 * 1024)   /* buffered before the AICA starts (or the rest of the song) */
 #define STREAM_DECODE_FRAMES 1024
 #define SFX_CACHE_BUDGET (1100 * 1024)
 /* AICA channels reserved for sound effects (streams take 2 each from the rest) */
@@ -43,6 +50,7 @@
 typedef struct {
     sfxhnd_t hnd;
     uint32_t lastUse;
+    bool pinned;             /* preloaded at boot, never evicted */
 } SfxCacheEntry;
 
 typedef struct DcAudioSystem DcAudioSystem;
@@ -68,8 +76,12 @@ typedef struct {
     uint32_t pos;            /* ADPCM bytes read from disc into buf */
     bool finished;           /* reached the end (non-looping) */
     uint64_t drainUntilMs;   /* keep "playing" until the buffered tail has been heard */
-    uint8_t* buf;            /* ADPCM read-ahead */
-    uint32_t bufRd, bufWr;   /* valid bytes are buf[bufRd..bufWr) */
+    uint8_t* buf;            /* ADPCM read-ahead: a ring of bufCap bytes (a power of two) */
+    uint32_t bufCap;
+    uint32_t bufRd, bufWr;   /* running byte counts: valid bytes are [bufRd, bufWr) mod bufCap */
+    uint32_t gen;            /* bumped by stop/seek: a read that finishes later is discarded */
+    uint32_t skipUntil;      /* after a seek: decode and discard until this song sample */
+    bool zombie;             /* stopped while its disc read was in flight: the I/O thread frees it */
     uint32_t decPos;         /* ADPCM byte offset of the next byte to decode */
     int16_t hist[2], step[2];/* ADPCM decoder state per channel */
     uint32_t decSample;      /* song sample index of the next decoded sample */
@@ -79,7 +91,7 @@ typedef struct {
     uint64_t playStartMs;
     bool started;            /* AICA stream running */
     bool startPending;       /* start requested; the stream thread starts it once data is buffered */
-    volatile bool ioBusy;    /* the stream thread is reading this stream's data (lock released) */
+    volatile bool ioBusy;    /* the I/O thread is reading this stream's data (lock released) */
     int aicaCh[2];           /* the AICA channels KOS gave this stream (for live pitch changes) */
     DcAudioSystem* owner;
 } DcInstance;
@@ -109,8 +121,10 @@ struct DcAudioSystem {
     int sfxChanCount;
     int8_t sfxChanOwner[64]; /* instance index or -1 */
     mutex_t lock;
-    kthread_t* thread;
+    kthread_t* thread;       /* disc reads for music */
+    kthread_t* feedThread;   /* feeds the AICA from RAM; never touches the disc */
     volatile bool quit;
+    uint32_t underruns;      /* times the music read-ahead ran dry (silence instead of a repeat) */
 };
 
 static DcAudioSystem* g_audio = nullptr;
@@ -176,7 +190,7 @@ static bool sfxInUse(DcAudioSystem* a, int32_t entry) {
 static bool sfxEvictOne(DcAudioSystem* a) {
     int32_t victim = -1; uint32_t oldest = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < a->hdr.entryCount; i++) {
-        if (a->sfx[i].hnd == SFXHND_INVALID) continue;
+        if (a->sfx[i].hnd == SFXHND_INVALID || a->sfx[i].pinned) continue;
         if (sfxInUse(a, (int32_t) i)) continue;
         if (a->sfx[i].lastUse < oldest) { oldest = a->sfx[i].lastUse; victim = (int32_t) i; }
     }
@@ -218,6 +232,8 @@ static ssize_t readAt(file_t f, uint32_t off, uint8_t* dst, uint32_t n) {
     return total;
 }
 
+static sfxhnd_t sfxLoadData(DcAudioSystem* a, int32_t entry, uint8_t* buf);
+
 static sfxhnd_t sfxEnsure(DcAudioSystem* a, int32_t entry) {
     SfxCacheEntry* c = &a->sfx[entry];
     c->lastUse = ++a->useCounter;
@@ -226,12 +242,19 @@ static sfxhnd_t sfxEnsure(DcAudioSystem* a, int32_t entry) {
     while (a->sfxBytes + e->size > SFX_CACHE_BUDGET) if (!sfxEvictOne(a)) break;
     uint8_t* buf = (uint8_t*) memalign(32, (e->size + 31) & ~31u);
     if (!buf) return SFXHND_INVALID;
-    mutex_lock(&a->lock);
+    /* not under a->lock: the feeder thread needs it to keep the music going during the read */
     ssize_t got = readAt(a->file, e->offset, buf, e->size);
-    mutex_unlock(&a->lock);
     if (got != (ssize_t) e->size) { free(buf); return SFXHND_INVALID; }
-    c->hnd = snd_sfx_load_raw_buf((char*) buf, e->size, e->rate, 4, e->channels);
+    sfxhnd_t h = sfxLoadData(a, entry, buf);
     free(buf);
+    return h;
+}
+
+/* Uploads an entry's ADPCM data (already in RAM) to sound RAM. Frees nothing. */
+static sfxhnd_t sfxLoadData(DcAudioSystem* a, int32_t entry, uint8_t* buf) {
+    SfxCacheEntry* c = &a->sfx[entry];
+    UtdcAudEntry* e = &a->entries[entry];
+    c->hnd = snd_sfx_load_raw_buf((char*) buf, e->size, e->rate, 4, e->channels);
     if (c->hnd == SFXHND_INVALID) {
         /* sound RAM full: drop everything not playing and retry once */
         while (sfxEvictOne(a)) {}
@@ -276,24 +299,48 @@ static void streamResetDecoder(DcInstance* in) {
 /* bytes of ADPCM per stereo/mono frame pair: mono packs 2 frames per byte, stereo 1 frame per byte */
 static inline uint32_t framesToAdpcmBytes(int channels, uint32_t frames) { return channels == 2 ? frames : frames / 2; }
 
-/* Tops up the ADPCM read-ahead from disc. Called from the stream thread. */
-static void streamPrefetch(DcAudioSystem* a, DcInstance* in) {
+static inline uint32_t ringUsed(const DcInstance* in) { return in->bufWr - in->bufRd; }
+static inline uint32_t ringFree(const DcInstance* in) { return in->bufCap - ringUsed(in); }
+
+static void ringPut(DcInstance* in, const uint8_t* src, uint32_t n) {
+    uint32_t idx = in->bufWr & (in->bufCap - 1), first = in->bufCap - idx;
+    if (first > n) first = n;
+    memcpy(in->buf + idx, src, first);
+    if (n > first) memcpy(in->buf, src + first, n - first);
+    in->bufWr += n;
+}
+
+static void freeStreamResources(DcInstance* in) {
+    if (in->file != FILEHND_INVALID) { fs_close(in->file); in->file = FILEHND_INVALID; }
+    free(in->buf); in->buf = nullptr;
+    in->zombie = false;
+}
+
+/* I/O thread, a->lock held on entry and exit (released during each disc read). Fills the ring
+   with back-to-back chunk reads. A stop or seek during a read bumps in->gen; the read is then
+   dropped, and a stopped stream's buffers are freed here. */
+static uint8_t g_ioChunk[STREAM_READ_CHUNK] __attribute__((aligned(32)));
+static void streamFill(DcAudioSystem* a, DcInstance* in) {
     UtdcAudEntry* e = &a->entries[in->entry];
-    if (in->bufRd > 0 && in->bufRd == in->bufWr) in->bufRd = in->bufWr = 0;
-    if (STREAM_PREFETCH - (in->bufWr - in->bufRd) < STREAM_READ_CHUNK) return;
-    if (in->bufRd > 0) { memmove(in->buf, in->buf + in->bufRd, in->bufWr - in->bufRd); in->bufWr -= in->bufRd; in->bufRd = 0; }
-    while (STREAM_PREFETCH - in->bufWr >= STREAM_READ_CHUNK) {
+    while (ringFree(in) >= STREAM_READ_CHUNK || (in->pos < e->size && ringFree(in) >= e->size - in->pos)) {
         if (in->pos >= e->size) {
             if (!in->loop) return;
             in->pos = 0;          /* wrap: the decoder resets when it reaches this point */
         }
         uint32_t n = STREAM_READ_CHUNK;
         if (n > e->size - in->pos) n = e->size - in->pos;
-        ssize_t got = readAt(in->file, e->offset + in->pos, in->buf + in->bufWr, n);
-        if (got <= 0) return;
-        in->bufWr += (uint32_t) got;
+        uint32_t gen = in->gen, off = e->offset + in->pos;
+        file_t f = in->file;
+        in->ioBusy = true;
+        mutex_unlock(&a->lock);
+        ssize_t got = readAt(f, off, g_ioChunk, n);
+        mutex_lock(&a->lock);
+        in->ioBusy = false;
+        if (in->zombie) { freeStreamResources(in); return; }
+        if (!in->active || gen != in->gen || got <= 0) return;
+        ringPut(in, g_ioChunk, (uint32_t) got);
         in->pos += (uint32_t) got;
-        if (n < STREAM_READ_CHUNK) return; /* reached end of file; continue next time */
+        if ((uint32_t) got < n) return;
     }
 }
 
@@ -307,17 +354,21 @@ static uint32_t streamDecode(DcAudioSystem* a, DcInstance* in, int16_t* L, int16
             in->decPos = 0; in->decSample = 0;
             streamResetDecoder(in);
         }
-        if (in->bufRd >= in->bufWr) break; /* read-ahead empty (disc slow) */
+        if (ringUsed(in) == 0) break; /* read-ahead empty (disc slow) */
         if (e->channels == 2) {
             uint32_t avail = in->bufWr - in->bufRd, left = e->size - in->decPos;
             uint32_t n = frames - done;
             if (n > avail) n = avail;
             if (n > left) n = left;
-            const uint8_t* src = in->buf + in->bufRd;
+            uint32_t idx = in->bufRd & (in->bufCap - 1);
+            if (n > in->bufCap - idx) n = in->bufCap - idx;      /* up to the end of the ring */
+            const uint8_t* src = in->buf + idx;
             for (uint32_t i = 0; i < n; i++) {
                 uint8_t b = src[i];
-                L[done + i] = adpcmStep(b >> 4, &in->hist[0], &in->step[0]);
-                R[done + i] = adpcmStep(b & 15, &in->hist[1], &in->step[1]);
+                if (L) L[done + i] = adpcmStep(b >> 4, &in->hist[0], &in->step[0]);
+                else adpcmStep(b >> 4, &in->hist[0], &in->step[0]);
+                if (R) R[done + i] = adpcmStep(b & 15, &in->hist[1], &in->step[1]);
+                else adpcmStep(b & 15, &in->hist[1], &in->step[1]);
             }
             in->bufRd += n; in->decPos += n; done += n; in->decSample += n;
         } else {
@@ -325,12 +376,15 @@ static uint32_t streamDecode(DcAudioSystem* a, DcInstance* in, int16_t* L, int16
             uint32_t nb = (frames - done) / 2;
             if (nb > avail) nb = avail;
             if (nb > left) nb = left;
+            uint32_t idx = in->bufRd & (in->bufCap - 1);
+            if (nb > in->bufCap - idx) nb = in->bufCap - idx;    /* up to the end of the ring */
             if (nb == 0) break;
-            const uint8_t* src = in->buf + in->bufRd;
+            const uint8_t* src = in->buf + idx;
             for (uint32_t i = 0; i < nb; i++) {
                 uint8_t b = src[i];
-                L[done + 2 * i] = adpcmStep(b & 15, &in->hist[0], &in->step[0]);
-                L[done + 2 * i + 1] = adpcmStep(b >> 4, &in->hist[0], &in->step[0]);
+                int16_t s0 = adpcmStep(b & 15, &in->hist[0], &in->step[0]);
+                int16_t s1 = adpcmStep(b >> 4, &in->hist[0], &in->step[0]);
+                if (L) { L[done + 2 * i] = s0; L[done + 2 * i + 1] = s1; }
             }
             in->bufRd += nb; in->decPos += nb; done += nb * 2; in->decSample += nb * 2;
         }
@@ -347,7 +401,23 @@ static void streamCheckpoint(DcInstance* in) {
     if (in->cpCount < STREAM_CHECKPOINTS) in->cpCount++;
 }
 
-/* Stream callback (stream thread, inside snd_stream_poll, a->lock held). Decodes into one shared
+/* After a seek: decodes (and discards) from the read-ahead up to in->skipUntil. Returns true once
+   there. Bounded per call so the feeder doesn't hold the lock long. a->lock held. */
+static bool streamSkip(DcAudioSystem* a, DcInstance* in) {
+    uint32_t budget = 64 * 1024;
+    while (in->decSample < in->skipUntil && budget > 0) {
+        uint32_t n = in->skipUntil - in->decSample;
+        if (n > budget) n = budget;
+        if (a->entries[in->entry].channels != 2) n &= ~1u;
+        if (n == 0) break;
+        uint32_t got = streamDecode(a, in, nullptr, nullptr, n);
+        if (got == 0) return false;             /* waiting for data */
+        budget = got >= budget ? 0 : budget - got;
+    }
+    return in->decSample >= in->skipUntil || in->finished;
+}
+
+/* Stream callback (feeder thread, inside snd_stream_poll, a->lock held). Decodes into one shared
    buffer of interleaved 16-bit PCM; KOS splits the channels into sound RAM. */
 static int16_t g_pcm[SND_STREAM_BUFFER_MAX / 2 * 2] __attribute__((aligned(32))); /* 64 KB */
 static void* streamCallback(snd_stream_hnd_t hnd, int req, int* recv) {
@@ -365,6 +435,7 @@ static void* streamCallback(snd_stream_hnd_t hnd, int req, int* recv) {
         uint32_t n = framesReq - written;
         if (n > STREAM_DECODE_FRAMES) n = STREAM_DECODE_FRAMES;
         uint32_t got = (in->finished || in->paused) ? 0 : streamDecode(g_audio, in, L, R, n);
+        if (got < n && !in->finished && !in->paused) g_audio->underruns++;
         if (got < n) {
             /* end of a one-shot stream (or the disc fell behind): pad with silence */
             memset(L + got, 0, (n - got) * 2);
@@ -386,44 +457,67 @@ static void* streamCallback(snd_stream_hnd_t hnd, int req, int* recv) {
     return g_pcm;
 }
 
-static void waitIo(DcAudioSystem* a, DcInstance* in);
 static void streamStartNow(DcAudioSystem* a, DcInstance* in);
 
-/* True if the read-ahead has room for another chunk and there is more to read. */
+/* True if half the read-ahead has played and there is more to read */
 static bool streamWantsData(DcAudioSystem* a, DcInstance* in) {
     UtdcAudEntry* e = &a->entries[in->entry];
     if (in->pos >= e->size && !in->loop) return false;
-    return STREAM_PREFETCH - (in->bufWr - in->bufRd) >= STREAM_READ_CHUNK;
+    return ringFree(in) >= in->bufCap / 2 || ringUsed(in) < STREAM_START_MIN;
 }
 
-/* Disc reads happen here with a->lock released (the instance is marked ioBusy, which stop /
-   seek / pause wait for), so the game thread never waits for the GD-ROM when it changes a
-   volume or a pitch. snd_stream_poll (which runs the decode callback) is called with the lock. */
+static inline bool streamLive(DcInstance* in) {
+    return in->active && !in->zombie && in->kind == UTDC_AUDKIND_STREAM && in->stream != SND_STREAM_INVALID && in->buf;
+}
+
+/* I/O thread: all music disc reads. They happen with a->lock released, so the game thread and the
+   feeder are never held up by the GD-ROM. */
 static void* streamThread(void* p) {
     DcAudioSystem* a = (DcAudioSystem*) p;
     while (!a->quit) {
         for (int i = 0; i < MAX_INSTANCES; i++) {
             mutex_lock(&a->lock);
             DcInstance* in = &a->inst[i];
-            bool live = in->active && in->kind == UTDC_AUDKIND_STREAM && in->stream != SND_STREAM_INVALID && in->buf;
-            if (live && (in->started || (in->startPending && !in->paused)) && streamWantsData(a, in)) {
-                in->ioBusy = true;
-                mutex_unlock(&a->lock);
-                streamPrefetch(a, in);
-                mutex_lock(&a->lock);
-                in->ioBusy = false;
+            if (streamLive(in) && (in->started || in->startPending) && streamWantsData(a, in)) streamFill(a, in);
+            mutex_unlock(&a->lock);
+        }
+        thd_sleep(20);
+    }
+    return nullptr;
+}
+
+/* Feeder thread (above the game thread's priority): starts streams once data is buffered and
+   keeps the AICA buffers topped up from RAM. It never reads the disc, so music keeps playing while
+   the game loads; if the read-ahead runs dry it plays silence (the AICA would otherwise repeat
+   its last ~0.7 s). */
+static void* feedThread(void* p) {
+    DcAudioSystem* a = (DcAudioSystem*) p;
+    uint32_t loggedUnderruns = 0;
+    uint64_t lastLog = 0, lastTrace = 0;
+    while (!a->quit) {
+        mutex_lock(&a->lock);
+        for (int i = 0; i < MAX_INSTANCES; i++) {
+            DcInstance* in = &a->inst[i];
+            if (!streamLive(in)) continue;
+            if (in->startPending && !in->paused && !in->started) {
+                UtdcAudEntry* e = &a->entries[in->entry];
+                bool skipped = in->skipUntil <= in->decSample || streamSkip(a, in);
+                bool enough = ringUsed(in) >= STREAM_START_MIN || (!in->loop && in->pos >= e->size);
+                if (skipped && enough) streamStartNow(a, in);
             }
-            live = in->active && in->kind == UTDC_AUDKIND_STREAM && in->stream != SND_STREAM_INVALID && in->buf;
-            if (live && in->startPending && !in->paused && !in->started) streamStartNow(a, in);
-            if (live && in->started) {
+            if (in->started) {
                 int pr = snd_stream_poll(in->stream);
-                static uint64_t lastLog;
-                if (getenv("BS_AUDIO_TRACE") && timer_ms_gettime64() - lastLog > 500) {
-                    lastLog = timer_ms_gettime64();
+                if (getenv("BS_AUDIO_TRACE") && timer_ms_gettime64() - lastTrace > 500) {
+                    lastTrace = timer_ms_gettime64();
                     logInfo("DC audio: poll -> %d (decSample %u, decPos %u/%u, rd %u wr %u pos %u)\n", pr, in->decSample, in->decPos, a->entries[in->entry].size, in->bufRd, in->bufWr, in->pos);
                 }
             }
-            mutex_unlock(&a->lock);
+        }
+        uint32_t u = a->underruns;
+        mutex_unlock(&a->lock);
+        if (u != loggedUnderruns && timer_ms_gettime64() - lastLog > 2000) {
+            logInfo("DC audio: music read-ahead ran dry (%u callbacks so far)\n", (unsigned) u);
+            loggedUnderruns = u; lastLog = timer_ms_gettime64();
         }
         thd_sleep(10);
     }
@@ -441,10 +535,10 @@ static uint32_t streamPlayingSample(DcAudioSystem* a, DcInstance* in) {
 }
 
 /* Repositions the decoder at song sample `target`: from the nearest checkpoint at or before it
-   (or the start of the song), then decodes forward. Discards the read-ahead. a->lock held. */
+   (or the start of the song). The read-ahead is discarded and refilled by the I/O thread; the
+   feeder decodes forward to the target before playing. No disc access here. a->lock held. */
 static void streamSeekSample(DcAudioSystem* a, DcInstance* in, uint32_t target) {
-    UtdcAudEntry* e = &a->entries[in->entry];
-    waitIo(a, in);
+    (void) a;
     int best = -1;
     for (int i = 0; i < in->cpCount; i++)
         if (in->cp[i].sample <= target && (best < 0 || in->cp[i].sample > in->cp[best].sample)) best = i;
@@ -456,24 +550,10 @@ static void streamSeekSample(DcAudioSystem* a, DcInstance* in, uint32_t target) 
         in->decPos = 0; in->decSample = 0; streamResetDecoder(in);
     }
     in->pos = in->decPos; in->bufRd = in->bufWr = 0;
+    in->gen++;
     in->finished = false; in->drainUntilMs = 0;
-    static int16_t scratchL[STREAM_DECODE_FRAMES], scratchR[STREAM_DECODE_FRAMES];
-    while (in->decSample < target) {
-        streamPrefetch(a, in);
-        uint32_t n = target - in->decSample;
-        if (n > STREAM_DECODE_FRAMES) n = STREAM_DECODE_FRAMES;
-        if (e->channels != 2) n &= ~1u;
-        if (n == 0) break;
-        if (streamDecode(a, in, scratchL, scratchR, n) == 0) break;
-    }
+    in->skipUntil = target;
     in->cpCount = 0; in->cpHead = 0;
-}
-
-/* Waits until the stream thread has finished reading this stream's data. a->lock held (it is
-   released while waiting so the thread can finish). Only operations that touch the read-ahead
-   need this (stop, seek, pause), and only right after a start does it ever wait. */
-static void waitIo(DcAudioSystem* a, DcInstance* in) {
-    while (in->ioBusy) { mutex_unlock(&a->lock); thd_pass(); mutex_lock(&a->lock); }
 }
 
 /* Requests AICA playback from the decoder's current position. a->lock held.
@@ -502,7 +582,6 @@ static void streamStartNow(DcAudioSystem* a, DcInstance* in) {
 
 /* Stops AICA playback, rewinding the decoder to what the listener last heard. a->lock held. */
 static void streamStopAica(DcAudioSystem* a, DcInstance* in) {
-    waitIo(a, in);
     if (!in->started) { in->startPending = false; return; }
     uint32_t heard = streamPlayingSample(a, in);
     snd_stream_stop(in->stream);
@@ -523,7 +602,6 @@ static void stopInstance(DcAudioSystem* a, DcInstance* in) {
         for (int k = 0; k < a->sfxChanCount; k++) if (a->sfxChanOwner[k] == idx) a->sfxChanOwner[k] = -1;
     } else {
         mutex_lock(&a->lock);
-        waitIo(a, in);
         in->startPending = false;
         if (in->stream != SND_STREAM_INVALID) {
             if (in->started) snd_stream_stop(in->stream);
@@ -531,8 +609,10 @@ static void stopInstance(DcAudioSystem* a, DcInstance* in) {
             snd_stream_destroy(in->stream);
             in->stream = SND_STREAM_INVALID;
         }
-        if (in->file != FILEHND_INVALID) { fs_close(in->file); in->file = FILEHND_INVALID; }
-        free(in->buf); in->buf = nullptr;
+        in->gen++;
+        /* a disc read in flight: the I/O thread frees the buffers when it returns (no waiting) */
+        if (in->ioBusy) in->zombie = true;
+        else freeStreamResources(in);
         mutex_unlock(&a->lock);
     }
     in->active = false;
@@ -558,17 +638,19 @@ static void dcaDestroy(AudioSystem* audio) {
     DcAudioSystem* a = (DcAudioSystem*) audio;
     a->quit = true;
     if (a->thread) thd_join(a->thread, nullptr);
+    if (a->feedThread) thd_join(a->feedThread, nullptr);
     for (int i = 0; i < MAX_INSTANCES; i++) stopInstance(a, &a->inst[i]);
+    for (int i = 0; i < MAX_INSTANCES; i++) if (a->inst[i].zombie) freeStreamResources(&a->inst[i]);
     snd_sfx_unload_all();
 }
 
 static DcInstance* allocInstance(DcAudioSystem* a, int32_t priority) {
-    for (int i = 0; i < MAX_INSTANCES; i++) if (!a->inst[i].active) return &a->inst[i];
+    for (int i = 0; i < MAX_INSTANCES; i++) if (!a->inst[i].active && !a->inst[i].zombie) return &a->inst[i];
     /* steal the oldest finished-or-oldest sfx */
     DcInstance* best = nullptr;
     for (int i = 0; i < MAX_INSTANCES; i++) {
         DcInstance* in = &a->inst[i];
-        if (in->kind != UTDC_AUDKIND_SFX) continue;
+        if (in->kind != UTDC_AUDKIND_SFX || in->zombie) continue;
         if (!best || in->startMs < best->startMs) best = in;
     }
     (void) priority;
@@ -668,7 +750,9 @@ static int32_t dcaPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prio
     } else {
         in->file = fs_open(a->path, O_RDONLY);
         if (in->file == FILEHND_INVALID) return -1;
-        in->buf = (uint8_t*) memalign(32, STREAM_PREFETCH);
+        in->bufCap = STREAM_RING;
+        in->buf = (uint8_t*) memalign(32, in->bufCap);
+        if (!in->buf) { in->bufCap = STREAM_RING_SMALL; in->buf = (uint8_t*) memalign(32, in->bufCap); }
         if (!in->buf) { fs_close(in->file); in->file = FILEHND_INVALID; return -1; }
         mutex_lock(&a->lock);
         in->active = true;
@@ -890,7 +974,6 @@ static void dcaSetTrackPosition(AudioSystem* audio, int32_t target, float second
             if (tgt >= e->samples) tgt = 0;
             if (e->channels != 2) tgt &= ~1u;
             mutex_lock(&a->lock);
-            waitIo(a, in);
             bool was = in->started || in->startPending;
             if (in->started) { snd_stream_stop(in->stream); in->started = false; }
             in->startPending = false;
@@ -1010,6 +1093,92 @@ AudioSystem* DcAudioSystem_create(const char* audioPath) {
     mutex_init(&a->lock, MUTEX_TYPE_RECURSIVE);
     g_audio = a;
     a->thread = thd_create(0, streamThread, a);
+    a->feedThread = thd_create(0, feedThread, a);
+    if (a->feedThread) thd_set_prio(a->feedThread, PRIO_DEFAULT - 1);   /* above the game thread */
     logInfo("DC audio: %u sounds, %u entries\n", a->hdr.soundCount, a->hdr.entryCount);
     return &a->base;
+}
+
+/* Sounds heard all the time (dialogue text voices, menu, saving, basic battle sounds), loaded into
+   sound RAM at boot and kept: otherwise the first line of every character's dialogue and the first
+   menu move each waited for a disc seek. About 300 KB of the 1.1 MB sound-effect budget. Loaded in
+   disc order (the builder puts all sound effects together at the end of AUDIO.BIN). */
+static const char* const kPreloadSounds[] = {
+    "snd_txt1", "snd_txt2", "snd_txtal", "snd_txtasg", "snd_txtasr", "snd_txtasr2", "snd_txtpap",
+    "snd_txtsans", "snd_txtsans2", "snd_txttor", "snd_txttor2", "snd_txttor3", "snd_txtund",
+    "snd_txtund2", "snd_txtund3", "snd_txtund4", "snd_floweytalk1", "snd_floweytalk2",
+    "snd_squeak", "snd_select", "snd_save", "snd_item", "snd_power", "snd_heal_c", "snd_noise",
+    "snd_battlefall", "snd_hurt1", "snd_damage", "snd_ehurt1", "snd_escaped", "snd_vaporized",
+    "snd_impact", "snd_laz", "snd_bell",
+};
+
+static int cmpEntryOffset(const void* x, const void* y) {
+    const UtdcAudEntry* ex = &g_audio->entries[*(const int32_t*) x];
+    const UtdcAudEntry* ey = &g_audio->entries[*(const int32_t*) y];
+    return ex->offset < ey->offset ? -1 : ex->offset > ey->offset;
+}
+
+void DcAudioSystem_preloadCommonSounds(AudioSystem* audio) {
+    DcAudioSystem* a = (DcAudioSystem*) audio;
+    DataWin* dw = a->base.dw;
+    if (!dw || !a->sfx) return;
+    int32_t want[64]; int n = 0;
+    for (uint32_t i = 0; i < dw->sond.count && i < a->hdr.soundCount && n < 64; i++) {
+        const char* name = dw->sond.sounds[i].name;
+        if (!name) continue;
+        int32_t e = a->soundToEntry[i];
+        if (e < 0 || (uint32_t) e >= a->hdr.entryCount || a->entries[e].kind != UTDC_AUDKIND_SFX) continue;
+        for (size_t k = 0; k < sizeof kPreloadSounds / sizeof kPreloadSounds[0]; k++)
+            if (!strcasecmp(name, kPreloadSounds[k])) { want[n++] = e; break; }
+    }
+    qsort(want, (size_t) n, sizeof want[0], cmpEntryOffset);
+    uint64_t t0 = timer_ms_gettime64();
+    uint32_t bytes = 0; int loaded = 0;
+    int reads = 0;
+    for (int k = 0; k < n;) {
+        /* one read for every wanted sound within a 256 KB window (they sit together on the disc) */
+        uint64_t start = a->entries[want[k]].offset, end = start + a->entries[want[k]].size;
+        int j = k + 1;
+        while (j < n && a->entries[want[j]].offset + a->entries[want[j]].size - start <= 256 * 1024) {
+            uint64_t e2 = a->entries[want[j]].offset + a->entries[want[j]].size;
+            if (e2 > end) end = e2;
+            j++;
+        }
+        /* sector-aligned read straight into RAM: one disc command for the whole window */
+        uint32_t aStart = (uint32_t) start & ~2047u;
+        uint32_t span = ((uint32_t) (end - aStart) + 2047u) & ~2047u;
+        uint8_t* win = (uint8_t*) memalign(32, span);
+        bool ok = false;
+        if (win) {
+            mutex_lock(&g_alignedReadLock);   /* same file handle as the other readers */
+            ok = fs_seek(a->file, (off_t) aStart, SEEK_SET) >= 0 && fs_read(a->file, win, span) >= (ssize_t) (end - aStart);
+            mutex_unlock(&g_alignedReadLock);
+        }
+        start = aStart;
+        reads++;
+        for (int m = k; m < j; m++) {
+            int32_t en = want[m];
+            UtdcAudEntry* e = &a->entries[en];
+            if (a->sfx[en].hnd != SFXHND_INVALID) { a->sfx[en].pinned = true; continue; }
+            if (a->sfxBytes + e->size > SFX_CACHE_BUDGET) while (a->sfxBytes + e->size > SFX_CACHE_BUDGET && sfxEvictOne(a)) {}
+            a->sfx[en].lastUse = ++a->useCounter;
+            sfxhnd_t h;
+            if (ok) {
+                /* snd_sfx_load_raw_buf wants a 32-byte aligned buffer */
+                uint8_t* tmp = (uint8_t*) memalign(32, (e->size + 31) & ~31u);
+                if (!tmp) continue;
+                memcpy(tmp, win + (e->offset - start), e->size);
+                h = sfxLoadData(a, en, tmp);
+                free(tmp);
+            } else {
+                h = sfxEnsure(a, en);
+            }
+            if (h == SFXHND_INVALID) continue;
+            a->sfx[en].pinned = true;
+            bytes += e->size; loaded++;
+        }
+        free(win);
+        k = j;
+    }
+    logInfo("DC audio: preloaded %d common sounds (%u KB) in %d reads, %u ms\n", loaded, (unsigned) (bytes / 1024), reads, (unsigned) (timer_ms_gettime64() - t0));
 }

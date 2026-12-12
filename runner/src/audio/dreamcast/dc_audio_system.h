@@ -10,5 +10,7 @@
 
 /* audioPath: AUDIO.BIN produced by the builder (e.g. "/cd/AUDIO.BIN") */
 AudioSystem* DcAudioSystem_create(const char* audioPath);
+/* Loads the sounds heard all the time into sound RAM (call after the audio system has its data.win) */
+void DcAudioSystem_preloadCommonSounds(AudioSystem* audio);
 
 #endif

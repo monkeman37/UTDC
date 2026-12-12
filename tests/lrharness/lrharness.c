@@ -111,8 +111,9 @@ static void video(const void* data, unsigned w, unsigned h, size_t pitch) {
         free(buf);
     }
 }
-static void audio(int16_t l, int16_t r) { (void) l; (void) r; }
-static size_t audio_batch(const int16_t* d, size_t n) { (void) d; return n; }
+static FILE* g_wav;
+static void audio(int16_t l, int16_t r) { if (g_wav) { int16_t b[2] = { l, r }; fwrite(b, 4, 1, g_wav); } }
+static size_t audio_batch(const int16_t* d, size_t n) { if (g_wav) fwrite(d, 4, n, g_wav); return n; }
 static void input_poll(void) {}
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port != 0 || device != RETRO_DEVICE_JOYPAD || index) return 0;
@@ -163,6 +164,7 @@ int main(int argc, char** argv) {
     EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, pa);
     eglBindAPI(EGL_OPENGL_API);
 
+    if (getenv("FC_PCM")) g_wav = fopen(getenv("FC_PCM"), "wb");
     retro_set_environment(env); retro_set_video_refresh(video); retro_set_audio_sample(audio);
     retro_set_audio_sample_batch(audio_batch); retro_set_input_poll(input_poll); retro_set_input_state(input_state);
     retro_init();

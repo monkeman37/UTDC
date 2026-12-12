@@ -101,6 +101,23 @@ butterscotch DATA.WIN --headless --lazy-rooms --lazy-textures --lazy-audio \
 Room transitions load 1–4 texture pages at ~16–37 ms each. VMU saves run in a
 background thread (~1 s, no frame drops).
 
+### Disc speed (0.3.0)
+
+`battle.json`-style input script from the start to the first Flowey battle,
+Data/Data CDI, PAL, `FC_SLOW_DISC=2 FC_STRICT_FONT=1`:
+
+| | 0.2.2 | 0.3.0 |
+|---|---|---|
+| Frames over 100 ms during play | 11 | 8 |
+| Total time in those frames | 3.6 s | 1.7 s |
+| Longest (sound / texture) | 455 ms step / 669 ms draw | 3 ms step / 533 ms draw |
+| Room change into room_area1 | 171 ms (then 669 ms in play) | 1073 ms, "Loading..." shown |
+| Common-sound preload at boot | – | 296 KB in 5 reads, 1.2 s |
+| Music repeats / dropouts (`FC_PCM`) | – | none |
+
+What remains are textures for things that appear mid-room (Flowey in
+room_area1_2, battle effects).
+
 ## Coverage sweeps (rooms, battles, objects)
 
 `runner/src/sweep.c` drives the game automatically. On the PC CLI build it is
