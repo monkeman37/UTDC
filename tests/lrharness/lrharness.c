@@ -66,7 +66,7 @@ static bool env(unsigned cmd, void* data) {
         for (int i = 0; i < g_nopts; i++) if (!strcmp(v->key, g_opts_k[i])) { v->value = g_opts_v[i]; return true; }
         v->value = NULL; return false;
     }
-    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool*) data = false; return true;
+    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: { static int n; *(bool*) data = (++n == 2); return true; } /* one update after start: the core only applies VMU/expansion options then */
     case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: *(unsigned*) data = 0; return true;
     case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
         struct retro_system_av_info* av = data;

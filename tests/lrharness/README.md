@@ -62,6 +62,14 @@ HLE BIOS and memory emulation hide:
   16/32/64-bit read/write handlers in `core/hw/sh4/sh4_mem.cpp` to print the PC of
   every misaligned access (a real SH-4 raises an address error).
 
+- **VMU screen** (`FC_LCD_DUMP=lcd.pgm`): in `core/hw/maple/maple_devs.cpp`
+  (VMU `MFID_2_LCD` block write), write the decoded 48x32 image as a PGM
+  (black = pixel on) and print `VMULCD write <n>`.
+
+The harness reports one variable update after start-up, because the libretro
+core only applies the expansion-slot options (VMU in A1) then; without it no VMU
+is attached.
+
 Set `FC_PCM=out.pcm` to record the core's audio (44.1 kHz stereo s16). 
 `pcm_repeats.py` finds stretches where audio repeats exactly (a starved music
 buffer looping) and `pcm_gaps.py` lists short dropouts inside loud passages.

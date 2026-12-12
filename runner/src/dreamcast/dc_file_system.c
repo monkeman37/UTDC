@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <kos.h>
 #include <dc/vmu_pkg.h>
+#include "vmu_art.h"
 #include <dc/maple.h>
 #include <dc/maple/vmu.h>
 #include <kos/thread.h>
@@ -127,23 +128,9 @@ static maple_device_t* findVmu(char* outDir, size_t n) {
 }
 
 static void buildIcon(vmu_pkg_t* pkg, uint8_t* iconData) {
-    /* simple original heart icon, 32x32 4bpp */
-    pkg->icon_pal[0] = 0xF000;  /* black */
-    pkg->icon_pal[1] = 0xFF22;  /* red   */
-    pkg->icon_pal[2] = 0xFFFF;  /* white */
-    for (int i = 3; i < 16; i++) pkg->icon_pal[i] = 0xF000;
-    memset(iconData, 0, 512);
-    for (int y = 0; y < 32; y++) {
-        for (int x = 0; x < 32; x++) {
-            float fx = (x - 15.5f) / 11.0f, fy = (y - 13.0f) / 11.0f;
-            float q = fx * fx + fy * fy - 1.0f;
-            bool in = (q * q * q - fx * fx * fy * fy * fy) < 0.0f;
-            int c = in ? 1 : 0;
-            int idx = y * 32 + x;
-            if (idx & 1) iconData[idx >> 1] |= (uint8_t) c;
-            else iconData[idx >> 1] |= (uint8_t) (c << 4);
-        }
-    }
+    /* red soul on black (runner/assets/dreamcast/save_icon.png), 32x32 4bpp */
+    memcpy(pkg->icon_pal, kSaveIconPalette, sizeof kSaveIconPalette);
+    memcpy(iconData, kSaveIconData, 512);
     pkg->icon_cnt = 1;
     pkg->icon_anim_speed = 0;
     pkg->icon_data = iconData;

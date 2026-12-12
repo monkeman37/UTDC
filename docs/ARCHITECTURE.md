@@ -58,7 +58,8 @@ other: it has to be built for it.
 - **main.c** – boot, loading screen (BIOS font glyphs copied to RAM at boot: the
   ROM can't be read while the GD-ROM uses the G1 bus), a monitor thread (lid open
   returns to the menu at any time; a stall of 20 s writes the stuck stage on
-  screen), controller→keyboard mapping,
+  screen; it also draws `runner/assets/dreamcast/vmu_lcd.png` on every VMU screen,
+  at once on plug-in and every 5 s), controller→keyboard mapping,
   50/60 Hz video mode (PAL consoles start at 50 Hz and offer 60 Hz at boot; VGA is
   60 Hz), vblank-locked frame pacing (`refresh / room_speed` vblanks per frame:
   2 at 60 Hz, 1-2-2 at 50 Hz, remainder carried over), stats.
@@ -74,7 +75,9 @@ other: it has to be built for it.
   256 KB), within 3/4 of the texture pool; a "Loading..." note is drawn on the
   displayed framebuffer if it takes over 120 ms.
 - **dc_file_system.c** – GameMaker files live in RAM; any change is packed
-  (deflate) into one VMU file and written by a background thread.
+  (deflate) into one VMU file and written by a background thread. The save icon
+  comes from `runner/assets/dreamcast/save_icon.png` (32x32, black background);
+  `runner/tools/gen_vmu_art.py` regenerates `vmu_art.h` from both images.
 - **audio/dreamcast/dc_audio_system.c** – sound effects via the KOS sfx
   manager (AICA ADPCM, per-channel volume/pitch updates; about 300 KB of
   dialogue/menu/battle sounds are loaded at boot and never evicted). Music:

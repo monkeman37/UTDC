@@ -23,6 +23,7 @@
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
 #include <dc/maple/keyboard.h>
+#include <dc/maple/vmu.h>
 #include <dc/sound/sound.h>
 #include <arch/arch.h>
 #include <malloc.h>
@@ -45,6 +46,7 @@
 #include "bytecode_cache.h"
 #include "dc_text_patches.h"
 #include "stb_ds.h"
+#include "vmu_art.h"
 #include "sweep.h"
 #include <dc/vblank.h>
 #include <dc/flashrom.h>
@@ -115,6 +117,23 @@ static void drawNotice(const char* l1, const char* l2) {
     drawText(fb, 16, 440, "Open the lid to return to the menu.", 0xFFFF);
 }
 
+/* The VMU screens show the soul (runner/assets/dreamcast/vmu_lcd.png) for the whole session: drawn
+   as soon as a VMU appears and redrawn every 5 s, in case one is swapped or its screen was changed. */
+static void vmuScreens(uint64_t now) {
+    static uint32_t shown = 0;          /* bit per port*8+unit that has the image */
+    static uint64_t lastAll = 0;
+    bool all = now - lastAll >= 5000;
+    if (all) lastAll = now;
+    uint32_t present = 0;
+    maple_device_t* dev;
+    for (int i = 0; (dev = maple_enum_type(i, MAPLE_FUNC_LCD)) != nullptr; i++) {
+        uint32_t bit = 1u << (dev->port * 8 + dev->unit);
+        present |= bit;
+        if ((all || !(shown & bit)) && vmu_draw_lcd_xbm(dev, kVmuLcdImage) == MAPLE_EOK) shown |= bit;
+    }
+    shown &= present;                   /* unplugged: draw again when it comes back */
+}
+
 static void* monitorThread(MAYBE_UNUSED void* p) {
     uint32_t lastBeat = g_beat;
     uint64_t lastChange = timer_ms_gettime64(), lidAt = 0, pvrCheckAt = lastChange;
@@ -123,6 +142,7 @@ static void* monitorThread(MAYBE_UNUSED void* p) {
     for (;;) {
         thd_sleep(100);
         uint64_t now = timer_ms_gettime64();
+        vmuScreens(now);
         int cdStatus = 0, discType = 0;
         if (!g_lidOpened && cdrom_get_status(&cdStatus, &discType) == 0 && cdStatus == CD_STATUS_OPEN) {
             dbglog(DBG_INFO, "DC: lid opened at stage '%s'\n", (const char*) g_stage);

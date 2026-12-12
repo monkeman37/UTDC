@@ -4,7 +4,7 @@ if(WIN32)
   enable_language(RC)   # wizard.rc: version info and manifest
 endif()
 
-set(UTDC_VERSION "0.3.0" CACHE STRING "Version string")
+set(UTDC_VERSION "0.3.1" CACHE STRING "Version string")
 set(UTDC_PAYLOAD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runner/build-dc" CACHE PATH "Folder with 1ST_READ.BIN and IP.BIN")
 
 set(CMAKE_C_STANDARD 99)
