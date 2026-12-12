@@ -26,6 +26,8 @@ typedef struct {
     const char* testInputs;  /* Butterscotch input-playback JSON copied to the disc as INPUT.JSN */
     int         overlay;     /* show the fps/timing overlay */
     int         log;         /* full serial log (UTDC.CFG log=1; also on for test options) */
+    int         padMb;       /* CD-R only: 0 = no padding, 650 or 700 = fill a CD-R of that size so the
+                                game data sits at the outer edge (faster reads) */
     int         exitFrame;   /* quit to BIOS after this game frame (0 = never) */
     const char* extraCfg[16]; /* extra KEY=VALUE lines for UTDC.CFG (test harness) */
     int         extraCfgCount;
@@ -69,15 +71,18 @@ typedef struct {
     const char* srcPath;   /* host file */
     const uint8_t* mem;    /* or in-memory contents */
     uint32_t memSize;
+    uint32_t zeroSize;     /* or this many zero bytes (the CD-R padding file) */
 } DiscFile;
 
+/* padMb (CD-R formats only): 0, or 650 / 700 to fill a CD-R of that size with a padding file placed
+   before the game files, so the game data sits at the faster outer edge of the disc. */
 int disc_write(BuildContext* ctx, DiscFormat fmt, const char* outPath,
                const uint8_t* ipBin, size_t ipSize,
-               const DiscFile* files, int fileCount, const char* volumeName);
+               const DiscFile* files, int fileCount, const char* volumeName, int padMb);
 
 int disc_write_burn_kit(BuildContext* ctx, DiscFormat fmt, const char* outPath, uint32_t msinfo,
                         const uint8_t* ipBin, size_t ipSize,
-                        const DiscFile* files, int fileCount, const char* volumeName);
+                        const DiscFile* files, int fileCount, const char* volumeName, int padMb);
 
 /* Payload embedded into the builder at compile time (see payload/) */
 extern const uint8_t utdc_payload_1st_read[];

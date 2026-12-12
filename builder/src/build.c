@@ -111,9 +111,9 @@ int utdc_build(BuildContext* ctx, const BuildOptions* opts) {
             if (all[i].srcPath || all[i].mem) files[fileCount++] = all[i];
         if (utdc_payload_1st_read_size < 1024) build_log(ctx, "warning: this builder has no Dreamcast runner embedded (development build)");
         if (disc_write(ctx, opts->format, opts->outPath, utdc_payload_ip_bin, utdc_payload_ip_bin_size,
-                       files, fileCount, "UNDERTALE_DC")) goto out;
+                       files, fileCount, "UNDERTALE_DC", opts->padMb)) goto out;
         if (opts->burnKit && opts->format != DISC_FORMAT_GDI && disc_write_burn_kit(ctx, opts->format, opts->outPath, opts->msinfo, utdc_payload_ip_bin, utdc_payload_ip_bin_size,
-                                                 files, fileCount, "UNDERTALE_DC")) goto out;
+                                                 files, fileCount, "UNDERTALE_DC", opts->padMb)) goto out;
     }
     build_progress(ctx, 1.0, "Done");
     rc = 0;

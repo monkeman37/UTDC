@@ -83,6 +83,20 @@ There are two layouts; both boot the same game:
 utdc-builder-cli ~/Undertale out/UNDERTALE.cdi --data-data
 ```
 
+**Faster loading (padding):** the Dreamcast drive spins at a constant speed, so
+the outer edge of a disc reads faster than the inside. With *Faster loading: put
+the game on the outer edge* (on by default in the wizard; command line:
+`--pad 700` or `--pad 650` for the CD-R size), the builder fills the disc with a
+zero-filled `0DUMMY.DAT` placed first, so the game data ends up near the edge.
+It leaves 16 MB free at the very end, where cheap CD-Rs read least reliably. The
+image grows to the size of the CD-R (it compresses to almost nothing), and
+burning takes longer. If a padded disc gives read errors on your console, build
+without padding.
+
+```sh
+utdc-builder-cli ~/Undertale out/UNDERTALE.cdi --data-data --pad 700
+```
+
 Burn the `.cdi` exactly as the builder wrote it. **Don't convert an Audio/Data
 image to Data/Data (or back) with another tool**: the game data is laid out for
 the position it has on the disc (LBA 11702 in an Audio/Data image, LBA 0 in a

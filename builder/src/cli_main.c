@@ -17,7 +17,7 @@ static void on_progress(void* u, double f, const char* s) {
 int main(int argc, char** argv) {
     win_crash_install();
     if (argc < 3) {
-        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--data-data] [--burn-kit] [--msinfo LBA] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--log] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
+        fprintf(stderr, "UTDC builder %s\nusage: %s <Undertale folder> <output.gdi|output.cdi> [--data-data] [--burn-kit] [--msinfo LBA] [--pad 700|650] [--music-rate HZ] [--sfx-rate HZ] [--overlay] [--log] [--test-inputs FILE] [--exit-frame N] [--cfg KEY=VALUE]\n", UTDC_VERSION, argv[0]);
         return 2;
     }
     BuildOptions o = {0};
@@ -40,6 +40,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--sfx-rate")) o.sfxRate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--test-inputs")) o.testInputs = argv[++i];
         else if (!strcmp(argv[i], "--msinfo")) o.msinfo = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--pad")) {
+            o.padMb = atoi(argv[++i]);
+            if (o.padMb != 700 && o.padMb != 650) { fprintf(stderr, "--pad takes the CD-R size in MB: 700 or 650\n"); return 2; }
+        }
         else if (!strcmp(argv[i], "--exit-frame")) o.exitFrame = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && o.extraCfgCount < 16) o.extraCfg[o.extraCfgCount++] = argv[++i];
     }
@@ -47,6 +51,8 @@ int main(int argc, char** argv) {
         if (o.format != DISC_FORMAT_CDI) { fprintf(stderr, "--data-data needs an output name ending in .cdi\n"); return 2; }
         o.format = DISC_FORMAT_CDI_DATA_DATA;
     }
+    if (o.padMb && o.format == DISC_FORMAT_GDI) fprintf(stderr, "note: --pad only applies to .cdi images; ignored\n");
+    if (o.format == DISC_FORMAT_GDI) o.padMb = 0;
     BuildContext ctx = {0};
     ctx.log = on_log; ctx.progress = on_progress;
     int rc = utdc_build(&ctx, &o);

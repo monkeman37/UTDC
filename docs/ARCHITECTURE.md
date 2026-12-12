@@ -101,3 +101,13 @@ other: it has to be built for it.
 - **disc.c** – ISO 9660 writer with Mode-1 raw sectors (EDC/ECC) and the GDI
   track layout.
 - **win_main.c** – the three-step wizard; **cli_main.c** – command line.
+
+## CD-R padding (`--pad 700|650`)
+
+The Dreamcast drive reads CD-Rs at constant angular velocity (about 2.3x faster
+at the outer edge than at the hub). With padding, `files_for_cdr` in disc.c adds
+`0DUMMY.DAT` (zeros; it sorts first, so it gets the lowest LBAs) sized so that the
+last track ends 2250 sectors (last session's lead-out) + 8192 sectors (16 MB
+margin) before the disc's capacity (LBA 359849 for 80 min, 332849 for 74 min).
+AUDIO.BIN follows, then DATA.WIN, TEXTURES.BIN and 1ST_READ.BIN at the edge.
+Applies to the .cdi and the burn kit; GD-ROM (.gdi) images are not padded.

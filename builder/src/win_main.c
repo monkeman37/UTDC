@@ -26,13 +26,15 @@
 #define IDC_FMT_CDI   110
 #define IDC_BURNKIT   111
 #define IDC_FMT_CDIDD 112
+#define IDC_PAD       113
+#define IDC_PADSIZE   114
 
 #define WM_APP_LOG      (WM_APP + 1)
 #define WM_APP_PROGRESS (WM_APP + 2)
 #define WM_APP_DONE     (WM_APP + 3)
 
-static HWND g_wnd, g_gameDir, g_outFile, g_build, g_progress, g_log, g_status, g_fmtGdi, g_fmtCdi, g_fmtCdiDD, g_burnKit;
-static int g_lastCdi = 0, g_lastKit = 0; /* g_lastCdi: 0 gdi, 1 audio/data cdi, 2 data/data cdi */
+static HWND g_wnd, g_gameDir, g_outFile, g_build, g_progress, g_log, g_status, g_fmtGdi, g_fmtCdi, g_fmtCdiDD, g_burnKit, g_pad, g_padSize;
+static int g_lastCdi = 0, g_lastKit = 0, g_lastPad = 0; /* g_lastCdi: 0 gdi, 1 audio/data cdi, 2 data/data cdi */
 static HFONT g_font;
 static volatile LONG g_running = 0;
 static BuildContext g_ctx;
@@ -83,7 +85,7 @@ static void onProgress(void* user, double frac, const char* status) {
     PostMessageW(g_wnd, WM_APP_PROGRESS, 0, (LPARAM) m);
 }
 
-typedef struct { char* gameDir; char* outPath; int cdi; int burnKit; } Job;
+typedef struct { char* gameDir; char* outPath; int cdi; int burnKit; int padMb; } Job;
 
 static DWORD WINAPI worker(LPVOID p) {
     Job* job = (Job*) p;
@@ -93,6 +95,7 @@ static DWORD WINAPI worker(LPVOID p) {
     o.outPath = job->outPath;
     o.format = job->cdi == 2 ? DISC_FORMAT_CDI_DATA_DATA : job->cdi ? DISC_FORMAT_CDI : DISC_FORMAT_GDI;
     o.burnKit = job->burnKit;
+    o.padMb = job->padMb;
     memset(&g_ctx, 0, sizeof g_ctx);
     g_ctx.log = onLog;
     g_ctx.progress = onProgress;
@@ -121,6 +124,8 @@ static void startBuild(void) {
     if (!out[0]) { MessageBoxW(g_wnd, L"Choose where to save the Dreamcast image.", L"UTDC Wizard", MB_ICONWARNING); return; }
     int cdi = SendMessageW(g_fmtCdiDD, BM_GETCHECK, 0, 0) == BST_CHECKED ? 2 : SendMessageW(g_fmtCdi, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     int kit = cdi && SendMessageW(g_burnKit, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int padMb = cdi && SendMessageW(g_pad, BM_GETCHECK, 0, 0) == BST_CHECKED
+              ? (SendMessageW(g_padSize, CB_GETCURSEL, 0, 0) == 1 ? 650 : 700) : 0;
     const wchar_t* ext = cdi ? L".cdi" : L".gdi";
     size_t ol = wcslen(out);
     if (ol >= 4 && (_wcsicmp(out + ol - 4, L".gdi") == 0 || _wcsicmp(out + ol - 4, L".cdi") == 0)) out[ol - 4] = 0;
@@ -141,8 +146,8 @@ static void startBuild(void) {
     Job* job = (Job*) malloc(sizeof(Job));
     job->gameDir = pathForCrt(dir, 1);
     job->outPath = outA;
-    job->cdi = cdi; job->burnKit = kit;
-    g_lastCdi = cdi; g_lastKit = kit;
+    job->cdi = cdi; job->burnKit = kit; job->padMb = padMb;
+    g_lastCdi = cdi; g_lastKit = kit; g_lastPad = padMb;
     SetWindowTextW(g_log, L"");
     SendMessageW(g_progress, PBM_SETPOS, 0, 0);
     InterlockedExchange(&g_running, 1);
@@ -237,13 +242,21 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_fmtCdi = mk(L"BUTTON", L"Burned CD-R on a real Dreamcast, Audio/Data (.cdi)", BS_AUTORADIOBUTTON, 130, 172, 400, 20, IDC_FMT_CDI);
         g_fmtCdiDD = mk(L"BUTTON", L"Burned CD-R, Data/Data (.cdi) - try this if Audio/Data won't boot", BS_AUTORADIOBUTTON, 130, 194, 440, 20, IDC_FMT_CDIDD);
         g_burnKit = mk(L"BUTTON", L"Also make files for burning on a Mac or Linux PC", BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP, 148, 216, 400, 20, IDC_BURNKIT);
+        g_pad = mk(L"BUTTON", L"Faster loading: put the game on the outer edge of a", BS_AUTOCHECKBOX | WS_TABSTOP, 148, 239, 330, 20, IDC_PAD);
+        g_padSize = mk(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 480, 237, 96, 120, IDC_PADSIZE);
+        SendMessageW(g_padSize, CB_ADDSTRING, 0, (LPARAM) L"700 MB CD-R");
+        SendMessageW(g_padSize, CB_ADDSTRING, 0, (LPARAM) L"650 MB CD-R");
+        SendMessageW(g_padSize, CB_SETCURSEL, 0, 0);
+        SendMessageW(g_pad, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(g_fmtGdi, BM_SETCHECK, BST_CHECKED, 0);
         EnableWindow(g_burnKit, FALSE);
-        g_build = mk(L"BUTTON", L"4. Build", BS_DEFPUSHBUTTON, 14, 246, 120, 32, IDC_BUILD);
-        g_status = mk(L"STATIC", L"Ready.", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 146, 254, 430, 18, IDC_STATUS);
-        g_progress = mk(PROGRESS_CLASSW, L"", 0, 14, 288, 562, 18, IDC_PROGRESS);
+        EnableWindow(g_pad, FALSE);
+        EnableWindow(g_padSize, FALSE);
+        g_build = mk(L"BUTTON", L"4. Build", BS_DEFPUSHBUTTON, 14, 270, 120, 32, IDC_BUILD);
+        g_status = mk(L"STATIC", L"Ready.", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 146, 278, 430, 18, IDC_STATUS);
+        g_progress = mk(PROGRESS_CLASSW, L"", 0, 14, 312, 562, 18, IDC_PROGRESS);
         SendMessageW(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 1000));
-        g_log = mk(WC_EDITW, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 14, 316, 562, 170, IDC_LOG);
+        g_log = mk(WC_EDITW, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 14, 340, 562, 146, IDC_LOG);
         guessDefaults();
         return 0;
     }
@@ -256,6 +269,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_FMT_CDIDD: {
             int cdi = LOWORD(wp) != IDC_FMT_GDI;
             EnableWindow(g_burnKit, cdi);
+            EnableWindow(g_pad, cdi);
+            EnableWindow(g_padSize, cdi);
             wchar_t out[MAX_PATH * 2];
             GetWindowTextW(g_outFile, out, MAX_PATH * 2);
             size_t ol = wcslen(out);
@@ -294,9 +309,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t msgText[1200];
             swprintf(msgText, 1200,
                 L"The CD-R image (%ls) is ready.\n\n"
-                L"On Windows: burn UNDERTALE.cdi to a good-quality 700 MB CD-R at 4x-8x with DiscJuggler, or with ImgBurn after installing its Padus CDI plugin (\"Write image file to disc\"). Burn it as it is: don't convert it to another layout.%ls\n\n"
+                L"On Windows: burn UNDERTALE.cdi to a good-quality %ls CD-R at 4x-8x with DiscJuggler, or with ImgBurn after installing its Padus CDI plugin (\"Write image file to disc\"). Burn it as it is: don't convert it to another layout.%ls\n\n"
                 L"The Dreamcast must support CD-R discs (MIL-CD); most consoles do, some made from late 2000 on don't.%ls",
                 g_lastCdi == 2 ? L"Data/Data" : L"Audio/Data",
+                g_lastPad == 650 ? L"650 MB (74 min) or larger" : L"700 MB",
                 g_lastKit ? L"\n\nOn a Mac or Linux PC: copy the burn-kit folder there and follow burn-kit\\README.txt." : L"",
                 g_lastCdi == 2 ? L"" : L"\n\nIf this disc doesn't boot on your console, build the Data/Data version and try that.");
             MessageBoxW(h, msgText, L"UTDC Wizard", MB_ICONINFORMATION);

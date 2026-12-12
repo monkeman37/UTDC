@@ -191,6 +191,7 @@ static int cmp_iso(const void* a, const void* b) { return strcmp(((const IsoEntr
 
 static uint32_t file_size(const DiscFile* df) {
     if (df->mem) return df->memSize;
+    if (df->zeroSize) return df->zeroSize;
     FILE* f = fopen(df->srcPath, "rb");
     if (!f) return 0xFFFFFFFFu;
     fseek(f, 0, SEEK_END);
@@ -296,13 +297,13 @@ static int write_iso(BuildContext* ctx, Track* t, const uint8_t* bootArea, size_
             if (t->lba != ents[i].lba) { build_log(ctx, "internal error: LBA mismatch"); free(ents); return -1; }
             const DiscFile* df = ents[i].df;
             FILE* src = NULL;
-            if (!df->mem) { src = fopen(df->srcPath, "rb"); if (!src) goto ioerr; }
+            if (!df->mem && !df->zeroSize) { src = fopen(df->srcPath, "rb"); if (!src) goto ioerr; }
             uint32_t left = ents[i].size, off = 0;
             while (left > 0) {
                 memset(sec, 0, SECTOR);
                 uint32_t n = left > SECTOR ? SECTOR : left;
                 if (df->mem) memcpy(sec, df->mem + off, n);
-                else if (fread(sec, 1, n, src) != n) { fclose(src); goto ioerr; }
+                else if (src && fread(sec, 1, n, src) != n) { fclose(src); goto ioerr; }
                 if (track_put(t, sec)) { if (src) fclose(src); goto ioerr; }
                 left -= n; off += n; written += n;
                 if ((off & 0xFFFFF) == 0) {
@@ -427,9 +428,33 @@ static uint8_t* scramble_boot(const uint8_t* src, uint32_t size) {
 }
 
 /* Replaces 1ST_READ.BIN in the file list with its scrambled copy (caller frees *owned). */
-static DiscFile* files_for_cdr(BuildContext* ctx, const DiscFile* files, int fileCount, uint8_t** owned) {
+/* Sectors write_iso uses for these files (system area, descriptors, path tables, root directory,
+   file data). */
+static uint32_t iso_sectors(const DiscFile* files, int fileCount) {
+    uint32_t dirBytes = 34 + 34, data = 0;
+    for (int i = 0; i < fileCount; i++) {
+        int l = 33 + (int)strlen(files[i].isoName) + 2; if (l & 1) l++;
+        if ((dirBytes % SECTOR) + (uint32_t)l > SECTOR) dirBytes = (dirBytes / SECTOR + 1) * SECTOR;
+        dirBytes += (uint32_t)l;
+        data += (file_size(&files[i]) + SECTOR - 1) / SECTOR;
+    }
+    return 16 + 2 + 2 + (dirBytes + SECTOR - 1) / SECTOR + data;
+}
+
+/* ---- CD-R padding ----
+ * The Dreamcast drive spins at a constant angular velocity: the outer edge of a disc passes the
+ * laser about twice as fast as the inner edge, so data there reads faster and a seek between two
+ * files crosses fewer tracks. A zero-filled file whose name sorts first (0DUMMY.DAT) takes the
+ * inner part of the disc; AUDIO.BIN comes next and DATA.WIN, TEXTURES.BIN and 1ST_READ.BIN end
+ * up at the very edge. The disc is filled up to its capacity minus the last session's lead-out
+ * and a 16 MB margin (the last millimetres of cheap or 80-minute CD-Rs read least reliably). */
+#define CDR_LAST_LEADOUT 2250       /* lead-out of a second session: 30 s */
+#define CDR_PAD_MARGIN   8192       /* 16 MB */
+static uint32_t cdr_capacity(int padMb) { return padMb >= 700 ? 359849u : 332849u; }   /* 80 / 74 min */
+
+static DiscFile* files_for_cdr_base(BuildContext* ctx, const DiscFile* files, int fileCount, uint8_t** owned) {
     *owned = NULL;
-    DiscFile* list = (DiscFile*)malloc(sizeof(DiscFile) * (size_t)(fileCount ? fileCount : 1));
+    DiscFile* list = (DiscFile*)malloc(sizeof(DiscFile) * (size_t)(fileCount + 1));
     if (!list) return NULL;
     memcpy(list, files, sizeof(DiscFile) * (size_t)fileCount);
     for (int i = 0; i < fileCount; i++) {
@@ -439,6 +464,30 @@ static DiscFile* files_for_cdr(BuildContext* ctx, const DiscFile* files, int fil
         if (!*owned) { free(list); return NULL; }
         list[i].mem = *owned;
     }
+    return list;
+}
+
+static DiscFile* files_for_cdr(BuildContext* ctx, const DiscFile* files, int fileCount, uint8_t** owned,
+                               int dataData, uint32_t dataLba, int padMb, int* countOut) {
+    DiscFile* list = files_for_cdr_base(ctx, files, fileCount, owned);
+    *countOut = fileCount;
+    if (!list || !padMb) return list;
+    DiscFile dummy = { "0DUMMY.DAT", NULL, NULL, 0, 1 };
+    list[fileCount] = dummy;
+    uint32_t iso = iso_sectors(list, fileCount + 1);                /* with a 1-sector dummy */
+    if (iso < CDR_MIN_TRACK - 2) iso = CDR_MIN_TRACK - 2;
+    uint32_t dataLen = iso + 2;                                        /* + run-out */
+    uint32_t end = dataData ? dataLen + CDR_SESSION_GAP + CDR_HEADER_LEN + 2 : dataLba + dataLen;
+    uint32_t limit = cdr_capacity(padMb) - CDR_LAST_LEADOUT - CDR_PAD_MARGIN;
+    if (end + 1024 > limit) {
+        build_log(ctx, "Padding: the game already fills a %d MB CD-R, no padding added", padMb);
+        return list;
+    }
+    uint32_t padSectors = limit - end + 1;
+    list[fileCount].zeroSize = padSectors * SECTOR;
+    *countOut = fileCount + 1;
+    build_log(ctx, "Padding: %.0f MB padding file (0DUMMY.DAT) first; the game data fills the outer part of a %d MB CD-R",
+              padSectors * (double)SECTOR / 1048576.0, padMb);
     return list;
 }
 
@@ -589,9 +638,9 @@ static int iso_head_in_memory(BuildContext* ctx, const uint8_t* ip, size_t ipSiz
 }
 
 static int write_cdi(BuildContext* ctx, const char* outPath, int dataData, const uint8_t* ip, size_t ipSize,
-                     const DiscFile* files, int fileCount, const char* volName) {
+                     const DiscFile* files, int fileCount, const char* volName, int padMb) {
     uint8_t* scr = NULL;
-    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr);
+    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr, dataData, dataData ? 0 : CDR_DATA_LBA, padMb, &fileCount);
     if (!list) return -1;
     FILE* f = fopen(outPath, "wb");
     if (!f) { build_log(ctx, "error: cannot create %s", outPath); free(list); free(scr); return -1; }
@@ -637,10 +686,11 @@ static int write_cdi(BuildContext* ctx, const char* outPath, int dataData, const
     if (cdi_write_trailer(f, base_name(outPath), volName, dataData, dataLen, hdrLba)) goto ioerr;
     ctx->stats.discBytes = discBytes;
     if (dataData)
-        build_log(ctx, "Wrote %s (CD-R image, Data/Data: game data in session 1, boot header at LBA %u; %.1f MB, fits on a 700 MB / 80 min CD-R)",
-                  outPath, hdrLba, discBytes / 1048576.0);
+        build_log(ctx, "Wrote %s (CD-R image, Data/Data: game data in session 1, boot header at LBA %u; %.1f MB, fits on a %s CD-R)",
+                  outPath, hdrLba, discBytes / 1048576.0, padMb == 650 ? "650 MB / 74 min" : "700 MB / 80 min");
     else
-        build_log(ctx, "Wrote %s (CD-R image, Audio/Data, %.1f MB of data; fits on a 700 MB / 80 min CD-R)", outPath, discBytes / 1048576.0);
+        build_log(ctx, "Wrote %s (CD-R image, Audio/Data, %.1f MB of data; fits on a %s CD-R)", outPath, discBytes / 1048576.0,
+                  padMb == 650 ? "650 MB / 74 min" : "700 MB / 80 min");
     rc = 0;
     goto out;
 ioerr:
@@ -746,14 +796,14 @@ static const char kBurnScriptDD[] =
 #endif
 
 static int write_burn_kit(BuildContext* ctx, const char* outPath, int dataData, uint32_t dataLba, const uint8_t* ip, size_t ipSize,
-                          const DiscFile* files, int fileCount, const char* volName) {
+                          const DiscFile* files, int fileCount, const char* volName, int padMb) {
     char dir[1024], p[1100];
     path_join_dir(dir, sizeof dir, outPath, "burn-kit");
     MKDIR_IMPL(dir);
     uint8_t* scr = NULL;
-    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr);
-    if (!list) return -1;
     if (dataData) dataLba = 0;
+    DiscFile* list = files_for_cdr(ctx, files, fileCount, &scr, dataData, dataLba, padMb, &fileCount);
+    if (!list) return -1;
     int rc = -1;
     FILE* f;
     uint8_t* head18 = NULL;
@@ -830,17 +880,17 @@ out:
 
 int disc_write(BuildContext* ctx, DiscFormat fmt, const char* outPath,
                const uint8_t* ipBin, size_t ipSize,
-               const DiscFile* files, int fileCount, const char* volumeName) {
+               const DiscFile* files, int fileCount, const char* volumeName, int padMb) {
     if (fmt == DISC_FORMAT_GDI) return write_gdi(ctx, outPath, ipBin, ipSize, files, fileCount, volumeName);
-    if (fmt == DISC_FORMAT_CDI) return write_cdi(ctx, outPath, 0, ipBin, ipSize, files, fileCount, volumeName);
-    if (fmt == DISC_FORMAT_CDI_DATA_DATA) return write_cdi(ctx, outPath, 1, ipBin, ipSize, files, fileCount, volumeName);
+    if (fmt == DISC_FORMAT_CDI) return write_cdi(ctx, outPath, 0, ipBin, ipSize, files, fileCount, volumeName, padMb);
+    if (fmt == DISC_FORMAT_CDI_DATA_DATA) return write_cdi(ctx, outPath, 1, ipBin, ipSize, files, fileCount, volumeName, padMb);
     build_log(ctx, "error: unknown disc format");
     return -1;
 }
 
 int disc_write_burn_kit(BuildContext* ctx, DiscFormat fmt, const char* outPath, uint32_t msinfo,
                         const uint8_t* ipBin, size_t ipSize,
-                        const DiscFile* files, int fileCount, const char* volumeName) {
+                        const DiscFile* files, int fileCount, const char* volumeName, int padMb) {
     return write_burn_kit(ctx, outPath, fmt == DISC_FORMAT_CDI_DATA_DATA, msinfo ? msinfo : CDR_DATA_LBA,
-                          ipBin, ipSize, files, fileCount, volumeName);
+                          ipBin, ipSize, files, fileCount, volumeName, padMb);
 }

@@ -50,11 +50,12 @@ HLE BIOS and memory emulation hide:
 - **Drive seek time** (`FC_SLOW_DISC=1`): in `core/reios/gdrom_hle.cpp`
   (`GDROM_HLE_ReadDMA`), add 150 ms (30M SH-4 cycles) to every non-sequential DMA
   read; the HLE otherwise only models the transfer rate.
-  `FC_SLOW_DISC=2` is closer to a CD-R in a real drive: every DMA read costs
-  1.2 ms per sector, a skip of up to 64 sectors forward is read through, and any
-  other seek costs 80 ms plus up to 120 ms with distance (capped at 1 s per
-  command, the scheduler's limit). Use it to compare disc layouts and
-  prefetching between builds.
+  `FC_SLOW_DISC=2` is closer to a CD-R in the Dreamcast's CAV drive: the radius
+  is worked out from the LBA (25 mm at 0, 58 mm at 80 min), a sector takes
+  1.1 ms x 58 / radius, a skip of up to 64 sectors forward is read through, and
+  any other seek costs 80 ms plus 120 ms per 33 mm the laser moves (capped at
+  1 s per command, the scheduler's limit). Use it to compare disc layouts,
+  padding and prefetching between builds.
 - **Command trace** (`FC_TRACE_GD=1`): print `GDCMD <code>` for every GD-ROM
   command and `GDABORT` for every abort to stdout, in order with the serial log
   (17 = DMA read, 28 = DMA stream).
